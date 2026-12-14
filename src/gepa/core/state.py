@@ -653,6 +653,14 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                 selected_parent = entry.get("selected_program_candidate")
                 proposed_parents = [selected_parent] if selected_parent is not None else []
 
+            # Each accepted candidate's own batch record, for its own subsample
+            # scores: the entry-level ones belong to ``proposals[0]``.
+            record_by_idx = {
+                record["candidate_idx"]: record
+                for record in entry.get("batch_proposals") or []
+                if record.get("candidate_idx") is not None
+            }
+
             for iter_id, candidate_idx in targets:
                 base = f"iterations/{iter_id}"
                 if os.path.exists(os.path.join(run_dir, base, "meta.json")):
@@ -683,6 +691,11 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                     "subsample_scores_before": entry.get("subsample_scores"),
                     "subsample_scores_after": entry.get("new_subsample_scores"),
                 }
+                own_record = record_by_idx.get(candidate_idx)
+                if own_record is not None:
+                    meta["subsample_ids"] = own_record.get("subsample_ids")
+                    meta["subsample_scores_before"] = own_record.get("subsample_scores_before")
+                    meta["subsample_scores_after"] = own_record.get("subsample_scores_after")
                 val_subscores: dict[DataId, float] | None = None
                 if candidate_idx is not None and candidate_idx < len(self.prog_candidate_val_subscores):
                     avg_score, coverage = self.get_program_average_val_subset(candidate_idx)

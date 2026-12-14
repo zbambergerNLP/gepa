@@ -296,17 +296,19 @@ def test_agent_state_rejected_siblings_get_own_dirs(run_dir):
         }
         for k in range(3)
     ]
-    state.full_program_trace.append({
-        "i": 4,
-        "iteration_id": "batch001",
-        "selected_program_candidate": 0,
-        "subsample_ids": [0],
-        "subsample_scores": [0.5],
-        "new_subsample_scores": [0.0],
-        "proposal_accepted": False,
-        "proposed_candidate": siblings[0]["candidate"],
-        "batch_proposals": siblings,
-    })
+    state.full_program_trace.append(
+        {
+            "i": 4,
+            "iteration_id": "batch001",
+            "selected_program_candidate": 0,
+            "subsample_ids": [0],
+            "subsample_scores": [0.5],
+            "new_subsample_scores": [0.0],
+            "proposal_accepted": False,
+            "proposed_candidate": siblings[0]["candidate"],
+            "batch_proposals": siblings,
+        }
+    )
 
     state.save(run_dir, write_agent_state=True)
 

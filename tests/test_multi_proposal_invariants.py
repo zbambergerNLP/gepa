@@ -563,6 +563,15 @@ def test_write_agent_state_records_each_proposals_own_parent(tmp_path, sampling)
         meta = json.loads((run_dir / "iterations" / iteration_id / "meta.json").read_text())
         assert meta["parent_iteration_ids"] == parents, iteration_id
 
+    # Each accepted dir also holds its own proposal's subsample scores.
+    for entry in state.full_program_trace:
+        for record in entry.get("batch_proposals") or []:
+            if record["candidate_idx"] is not None:
+                meta_path = run_dir / "iterations" / cand_to_iter[record["candidate_idx"]] / "meta.json"
+                meta = json.loads(meta_path.read_text())
+                for key in ("subsample_ids", "subsample_scores_before", "subsample_scores_after"):
+                    assert meta[key] == record[key], (meta_path.parent.name, key)
+
 
 def test_batch_proposals_not_recorded_without_write_agent_state(tmp_path):
     result = gepa.optimize(

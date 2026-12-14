@@ -600,13 +600,15 @@ class _ReversedAllImprovements(AllImprovements):
         return list(reversed(super().select(proposals, state, criterion)))
 
 
-@pytest.mark.parametrize("site", ["second-add", "inside-first-add"])
+@pytest.mark.parametrize("site", ["second-add", "inside-first-add", "log-after-first-add"])
 def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypatch, site):
     """An add of a selected candidate raises partway through a batch.
 
     ``second-add``: the first candidate enters the pool, then the next add
     raises. ``inside-first-add``: the first add raises after the candidate
-    entered the pool (here, while writing its agent files). In both cases each
+    entered the pool (here, while writing its agent files).
+    ``log-after-first-add``: the first add completes, then logging its LM calls
+    raises. In all cases each
     pool candidate's iteration dir must hold its own text and no ``-r`` dir
     may repeat a pool candidate as rejected. The iteration counts as accepted,
     and the next iteration tries a merge, as after any new pool candidate.
@@ -634,6 +636,17 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
             return real_add(self, *args, **kwargs)
 
         monkeypatch.setattr(GEPAEngine, "_add_evaluated_program", failing_add)
+    elif site == "log-after-first-add":
+        real_log = GEPAEngine._log_proposal_lm_calls
+
+        def failing_log(self, *args, **kwargs):
+            # candidate_idx is -1 for a rejected proposal; fail only after an add.
+            if calls["n"] and not calls["failed"] and kwargs["candidate_idx"] >= 0:
+                calls["failed"] = calls["iteration"]
+                raise TypeError("unloggable metadata")
+            return real_log(self, *args, **kwargs)
+
+        monkeypatch.setattr(GEPAEngine, "_log_proposal_lm_calls", failing_log)
     else:
         real_write = GEPAEngine._write_agent_iteration_files
 

@@ -984,6 +984,9 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
                 # Set per candidate, so a later failure in this loop still
                 # leaves the candidates already in the pool marked as accepted.
                 self._mark_batch_candidate_accepted(trace_entry, batch_records, proposal, new_idx)
+            any_accepted = True
+            # Before the logging and callbacks, so a failure there cannot skip it.
+            self._note_reflective_candidate_pooled()
             self._log_proposal_lm_calls(iteration, proposal, candidate_idx=new_idx)
             notify_callbacks(
                 self.callbacks,
@@ -997,8 +1000,6 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
                     metadata=proposal.metadata or {},
                 ),
             )
-            any_accepted = True
-            self._note_reflective_candidate_pooled()
 
         if self.write_agent_state:
             trace_entry["proposal_accepted"] = any_accepted

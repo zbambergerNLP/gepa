@@ -940,8 +940,13 @@ def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, 
     assert not list(run_dir.rglob("*_prog_1.json"))
 
 
-def test_update_state_rejects_missing_objective_scores_before_changes(run_dir):
+def test_update_state_rejects_missing_objective_scores_before_changes(monkeypatch):
     """The objective-scores check runs before the add changes any list."""
+
+    def no_change_allowed(self, *args, **kwargs):
+        raise AssertionError("the add started to change the state before the objective check")
+
+    monkeypatch.setattr(state_mod.GEPAState, "_append_new_program", no_change_allowed)
     base = ValsetEvaluation(
         outputs_by_val_id={0: "a"},
         scores_by_val_id={0: 0.5},

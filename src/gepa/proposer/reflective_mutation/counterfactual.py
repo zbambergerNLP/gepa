@@ -14,11 +14,14 @@ For each reflection job, the proposer makes three language-model passes:
    reflection appended as the direction of the edit.
 
 When the counterfactual pass yields no parsable alternatives, the edit pass runs
-without a direction and the proposal records the fallback.
+without a direction and the proposal records ``counterfactual_fallback``. When the
+counterfactual call itself fails, the job makes no proposal and records
+``counterfactual_error``. A pool with one idea uses it without a selector call.
 """
 
 from __future__ import annotations
 
+import hashlib
 import random
 import re
 from dataclasses import dataclass
@@ -34,7 +37,7 @@ from gepa.strategies.action_space import DEFAULT_VERBALIZED_ACTION_K, Verbalized
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.text_limits import TextLimitError, TextLimits
 
-COUNTERFACTUAL_POLICY_VERSION = 1
+COUNTERFACTUAL_POLICY_VERSION = 2
 DEFAULT_COUNTERFACTUAL_ALTERNATIVES = 3
 
 COUNTERFACTUAL_PROMPT_TEMPLATE = """I provided an assistant with the following instructions to perform a task for me:
@@ -213,12 +216,15 @@ def counterfactual_policy_contract(
     Returns:
         JSON-serializable policy fields used for reproducible runs.
     """
+    prompt_text = "\0".join((COUNTERFACTUAL_PROMPT_TEMPLATE, COUNTERFACTUAL_SELECTOR_PROMPT, EDIT_DIRECTION_SUFFIX))
     return {
         "version": COUNTERFACTUAL_POLICY_VERSION,
+        "prompts_sha256": hashlib.sha256(prompt_text.encode()).hexdigest(),
         "branch_point": "decisive_agent_step",
         "n_alternatives": n_alternatives,
         "k": k,
         "k_effective": "min(k, pool_size)",
+        "single_idea_pool": "chosen_without_selector_call",
         "tau": tau if tau is not None else "1/k_effective",
         "sampling": "tail",
         "selection_granularity": "per_job",
@@ -271,9 +277,30 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
         self.k = k
         self.tau = tau
 
+    def bind_logger(self, logger: Any) -> None:
+        """Use GEPA's run logger unless the caller supplied one.
+
+        Args:
+            logger: Object exposing ``log(message)``.
+        """
+        if self.logger is None:
+            self.logger = logger
+
+    def bind_reflection_prompt_template(self, template: str | dict[str, str] | None) -> None:
+        """Use the run's edit-pass template unless the caller supplied one.
+
+        Args:
+            template: Template passed to ``optimize``, or ``None``.
+        """
+        if self.reflection_prompt_template is None:
+            self.reflection_prompt_template = template
+
     def _select_idea(
         self, ideas: list[CounterfactualIdea], current_text: str, feedback: str
     ) -> tuple[CounterfactualIdea, dict[str, Any]]:
+        if len(ideas) == 1:
+            # The pick is fixed, so skip the selector call and its random draw.
+            return ideas[0], {"k": 1, "sampled": [ideas[0].menu_id], "single_idea_pool": True}
         k_effective = min(self.k, len(ideas))
         selector = CounterfactualIdeaSelector(
             ideas, self.lm, k=k_effective, tau=self.tau, rng=self.rng, text_limits=self.text_limits
@@ -318,12 +345,18 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
 
         edit_jobs: list[int] = []
         edit_rendered = []
-        for job_idx, cf_output in zip(active, cf_outputs, strict=True):
+        for job_idx, (cf_prompt, _cf_messages), cf_output in zip(active, cf_rendered, cf_outputs, strict=True):
             candidate, dataset, (name,) = jobs[job_idx]
             metadata = proposals[job_idx].metadata
             metadata["action"] = "counterfactual"
+            metadata["counterfactual_prompt"] = _prompt_text(cf_prompt)
+            if cf_output is None:
+                # A failed call drops the proposal, as the vanilla path does, instead of a silent vanilla edit.
+                metadata["counterfactual_error"] = True
+                self._log(f"Counterfactual pass failed for component '{name}'; skipping this proposal.")
+                continue
             metadata["counterfactual_raw_output"] = cf_output
-            ideas = parse_counterfactual_ideas(cf_output or "")
+            ideas = parse_counterfactual_ideas(cf_output)
             metadata["counterfactual_pool"] = [idea.to_dict() for idea in ideas]
             prompt, messages = self._render(candidate[name], dataset[name], self._resolve_template(name))
             if ideas:
@@ -336,7 +369,7 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
                 )
                 prompt, messages = self._append_direction(prompt, suffix)
             else:
-                metadata["counterfactual_fallback"] = True
+                metadata["counterfactual_fallback"] = "no_ideas"
                 self._log("Counterfactual pass returned no alternatives; editing without a direction.")
             edit_jobs.append(job_idx)
             edit_rendered.append((prompt, messages))
@@ -373,3 +406,17 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
                     break
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
         return prompt, messages
+
+
+def _prompt_text(prompt: Any) -> str:
+    """Return the text of a rendered prompt, leaving out image parts."""
+    if isinstance(prompt, str):
+        return prompt
+    parts: list[str] = []
+    for message in prompt:
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        else:
+            parts.extend(part["text"] for part in content if part.get("type") == "text")
+    return "\n".join(parts)

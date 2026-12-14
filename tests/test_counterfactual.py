@@ -93,7 +93,7 @@ def test_reflect_falls_back_without_direction_when_no_ideas():
     assert proposal.new_texts == {"sys": "NEW INSTRUCTION"}
     assert len(lm.prompts) == 2
     assert "## Direction for this edit" not in lm.prompts[1]
-    assert proposal.metadata["counterfactual_fallback"] is True
+    assert proposal.metadata["counterfactual_fallback"] == "no_ideas"
     assert "counterfactual_choice" not in proposal.metadata
 
 
@@ -136,3 +136,146 @@ def test_policy_contract_is_json():
     contract = counterfactual_policy_contract()
     assert contract["branch_point"] == "decisive_agent_step"
     json.dumps(contract)
+
+
+class BatchDispatchLM(DispatchLM):
+    """Adds a batch transport; listed prompts fail on the per-prompt path."""
+
+    def __init__(self, fail_markers=(), **kwargs):
+        super().__init__(**kwargs)
+        self.fail_markers = fail_markers
+        self.batches = []
+
+    def __call__(self, prompt):
+        text = prompt if isinstance(prompt, str) else json.dumps(prompt)
+        if any(marker in text for marker in self.fail_markers):
+            raise RuntimeError("transport failed")
+        return super().__call__(prompt)
+
+    def batch_complete(self, prompts):
+        self.batches.append(len(prompts))
+        if self.fail_markers:
+            raise RuntimeError("batch failed")
+        return [self(prompt) for prompt in prompts]
+
+
+def _two_jobs():
+    first = _job()
+    second = ({"sys": "OLD2"}, {"sys": [{"Inputs": "q2", "Generated Outputs": "a2", "Feedback": "FAILJOB2"}]}, ["sys"])
+    return [first, second]
+
+
+def test_reflect_many_batches_each_pass_across_jobs():
+    lm = BatchDispatchLM()
+    reflector = CounterfactualReflectionLM(lm, rng=random.Random(0))
+    results = reflector.reflect_many(_two_jobs())
+
+    assert lm.batches == [2, 2]
+    assert [proposal.new_texts for proposal, _ in results] == [{"sys": "NEW INSTRUCTION"}] * 2
+    assert all(proposal.metadata["counterfactual_choice"] for proposal, _ in results)
+
+
+def test_failed_counterfactual_call_drops_only_that_proposal():
+    lm = BatchDispatchLM(fail_markers=("FAILJOB2",))
+    reflector = CounterfactualReflectionLM(lm, rng=random.Random(0))
+    (first, _), (second, _) = reflector.reflect_many(_two_jobs())
+
+    assert first.new_texts == {"sys": "NEW INSTRUCTION"}
+    assert second.new_texts == {}
+    assert second.metadata["counterfactual_error"] is True
+    assert "counterfactual_fallback" not in second.metadata
+    assert "FAILJOB2" in second.metadata["counterfactual_prompt"]
+    json.dumps(second.metadata)
+
+
+def test_single_idea_pool_skips_selector_call():
+    one_idea = (
+        "<trace><decisive_step>Step 1</decisive_step><alternative><action>ask</action>"
+        "<reflection>Ask first.</reflection></alternative></trace>"
+    )
+    lm = DispatchLM(cf_output=one_idea)
+    proposal, _ = CounterfactualReflectionLM(lm, rng=random.Random(0)).reflect(*_job())
+
+    assert len(lm.prompts) == 2
+    assert proposal.metadata["counterfactual_choice"] == "t1.a1"
+    assert proposal.metadata["counterfactual_selector"]["single_idea_pool"] is True
+
+
+def test_pool_larger_than_k_scores_only_k_candidates():
+    lm = DispatchLM()
+    proposal, _ = CounterfactualReflectionLM(lm, k=2, rng=random.Random(0)).reflect(*_job())
+
+    record = proposal.metadata["counterfactual_selector"]
+    assert record["k"] == 2
+    assert "Score 2 candidate reflections" in lm.prompts[1]
+    assert proposal.metadata["counterfactual_choice"] in {"t1.a1", "t1.a2", "t2.a1"}
+
+
+def test_multimodal_prompt_gets_direction_without_changing_counterfactual_prompt():
+    from gepa.image import Image
+
+    candidate, dataset, components = _job()
+    dataset = {"sys": [{**dataset["sys"][0], "Screenshot": Image(url="https://example.com/a.png")}]}
+    lm = DispatchLM()
+    proposal, _ = CounterfactualReflectionLM(lm, rng=random.Random(0)).reflect(candidate, dataset, components)
+
+    assert proposal.new_texts == {"sys": "NEW INSTRUCTION"}
+    assert lm.prompts[0].startswith("[")  # recorded as JSON, so the request was a message list
+    assert "## Direction for this edit" not in lm.prompts[0]
+    assert "## Direction for this edit" in lm.prompts[2]
+    assert "## Direction for this edit" not in proposal.metadata["counterfactual_prompt"]
+    json.dumps(proposal.metadata)
+
+
+def test_retry_state_restore_replays_the_same_choice():
+    class FlakySelectorLM(DispatchLM):
+        def __init__(self):
+            super().__init__()
+            self.failed = False
+
+        def __call__(self, prompt):
+            if "## Counterfactual reflections" in prompt and not self.failed:
+                self.failed = True
+                raise RuntimeError("selector transport failed")
+            return super().__call__(prompt)
+
+    clean = CounterfactualReflectionLM(DispatchLM(), rng=random.Random(3)).reflect(*_job())[0]
+    reflector = CounterfactualReflectionLM(FlakySelectorLM(), rng=random.Random(3))
+    state = reflector.get_batch_retry_state()
+    with pytest.raises(RuntimeError):
+        reflector.reflect(*_job())
+    reflector.set_batch_retry_state(state)
+    retried = reflector.reflect(*_job())[0]
+
+    assert retried.metadata["counterfactual_choice"] == clean.metadata["counterfactual_choice"]
+
+
+def test_bind_hooks_fill_only_missing_settings():
+    logged = []
+
+    class Logger:
+        def log(self, message):
+            logged.append(message)
+
+    reflector = CounterfactualReflectionLM(DispatchLM(cf_output="none"))
+    reflector.bind_logger(Logger())
+    reflector.bind_reflection_prompt_template("Edit <curr_param> using <side_info>. CUSTOM")
+    reflector.reflect(*_job())
+    assert any("no alternatives" in message for message in logged)
+    assert "CUSTOM" in reflector.lm.prompts[-1]
+
+    preset = CounterfactualReflectionLM(DispatchLM(), reflection_prompt_template="KEEP <curr_param> <side_info>")
+    preset.bind_reflection_prompt_template("OTHER <curr_param> <side_info>")
+    assert preset.reflection_prompt_template == "KEEP <curr_param> <side_info>"
+
+
+def test_policy_contract_hashes_prompt_text():
+    from gepa.proposer.reflective_mutation import counterfactual
+
+    before = counterfactual_policy_contract()["prompts_sha256"]
+    original = counterfactual.EDIT_DIRECTION_SUFFIX
+    counterfactual.EDIT_DIRECTION_SUFFIX = original + " changed"
+    try:
+        assert counterfactual_policy_contract()["prompts_sha256"] != before
+    finally:
+        counterfactual.EDIT_DIRECTION_SUFFIX = original

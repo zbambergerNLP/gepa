@@ -899,12 +899,19 @@ def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, 
     objective front, or at the last cartesian key. Every list and frontier must
     equal its value before the add, and the add's best-output files are removed.
     The run dir name has glob characters, and the val id "a/b" writes to a
-    nested task dir, so the cleanup must build each exact path.
+    nested task dir, so the cleanup must build each exact path. The cleanup
+    must keep the files that other candidates wrote to the same task dirs.
     """
     import copy
 
     run_dir = tmp_path / "run[1]"
     run_dir.mkdir()
+    kept = [
+        run_dir / "generated_best_outputs_valset" / f"task_{val_id}" / "iter_0_prog_0.json" for val_id in ("x", "a/b")
+    ]
+    for path in kept:
+        path.parent.mkdir(parents=True)
+        path.write_text("{}")
 
     seed = {"system_prompt": "seed"}
     base = ValsetEvaluation(
@@ -938,6 +945,7 @@ def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, 
     assert {name: getattr(state, name) for name in _ADD_STATE_ATTRS} == before
     assert state.program_candidates == [seed]
     assert not list(run_dir.rglob("*_prog_1.json"))
+    assert all(path.exists() for path in kept)
 
 
 def test_update_state_rejects_missing_objective_scores_before_changes(monkeypatch):

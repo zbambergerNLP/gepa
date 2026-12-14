@@ -600,8 +600,9 @@ class _ReversedAllImprovements(AllImprovements):
         return list(reversed(super().select(proposals, state, criterion)))
 
 
+@pytest.mark.parametrize("write_agent_state", [True, False], ids=["agent-state", "no-agent-state"])
 @pytest.mark.parametrize("site", ["second-add", "inside-first-add", "log-after-first-add"])
-def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypatch, site):
+def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypatch, site, write_agent_state):
     """An add of a selected candidate raises partway through a batch.
 
     ``second-add``: the first candidate enters the pool, then the next add
@@ -612,6 +613,8 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
     pool candidate's iteration dir must hold its own text and no ``-r`` dir
     may repeat a pool candidate as rejected. The iteration counts as accepted,
     and the next iteration tries a merge, as after any new pool candidate.
+    Without ``write_agent_state`` the accept and merge bookkeeping must be the
+    same; only the iteration dir checks are skipped.
     """
     from gepa.core.engine import GEPAEngine
     from gepa.proposer.merge import MergeProposer
@@ -683,7 +686,7 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
         use_merge=True,
         callbacks=[log],
         run_dir=str(run_dir),
-        write_agent_state=True,
+        write_agent_state=write_agent_state,
         seed=0,
         display_progress_bar=False,
         raise_on_exception=False,
@@ -693,6 +696,8 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
     ends = {e["iteration"]: e["proposal_accepted"] for e in log.by["on_iteration_end"]}
     assert ends[failed_iteration] is True
     assert failed_iteration + 1 in merge_iterations
+    if not write_agent_state:
+        return
 
     state = GEPAState.load(str(run_dir))
     for candidate_idx, iteration_id in state._candidate_idx_to_iteration_id().items():
@@ -862,14 +867,15 @@ def test_write_agent_state_marks_entry_not_accepted_when_batch_fails(tmp_path, m
     assert GEPAState.load(str(run_dir)).is_consistent()
 
 
+@pytest.mark.parametrize("write_agent_state", [True, False], ids=["agent-state", "no-agent-state"])
 @pytest.mark.parametrize("outcome", ["full-eval-fails", "subsample-rejected", "add-fails-after-pool"])
-def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch, outcome):
+def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch, outcome, write_agent_state):
     """A merge archives ``accepted`` as whether it entered the pool, never ``null``.
 
     A merge rejected on its subsample, or whose full eval fails, is not
     accepted. A merge whose add fails after it entered the pool is accepted,
     uses up one merge attempt and one due merge, and its iteration end event
-    says so.
+    says so. Without ``write_agent_state`` only the meta.json checks are skipped.
     """
     from gepa.core.engine import GEPAEngine
     from gepa.proposer.base import CandidateProposal
@@ -932,18 +938,20 @@ def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch
         use_merge=True,
         callbacks=[log, _MergesDueAtEnd()],
         run_dir=str(run_dir),
-        write_agent_state=True,
+        write_agent_state=write_agent_state,
         seed=0,
         display_progress_bar=False,
         raise_on_exception=False,
     )
     assert merge, "no merge was attempted"
-    meta = json.loads((run_dir / "iterations" / merge["iteration_id"] / "meta.json").read_text())
     pooled = outcome == "add-fails-after-pool"
     ends = {e["iteration"]: e["proposal_accepted"] for e in log.by["on_iteration_end"]}
     assert ends[merge["iteration"]] is pooled
     assert merge["proposer"].total_merges_tested == int(pooled)
     assert merge["merges_due_after"] == merge["merges_due_before"] - int(pooled)
+    if not write_agent_state:
+        return
+    meta = json.loads((run_dir / "iterations" / merge["iteration_id"] / "meta.json").read_text())
     if pooled:
         assert meta["accepted"] is True
         assert meta["candidate_idx"] is not None

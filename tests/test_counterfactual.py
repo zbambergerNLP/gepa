@@ -247,7 +247,7 @@ def test_selector_error_drops_the_job_instead_of_raising():
     proposal, _ = CounterfactualReflectionLM(BrokenSelectorLM(), rng=random.Random(0)).reflect(*_job())
 
     assert proposal.new_texts == {}
-    assert proposal.metadata["counterfactual_selector_error"] == "selector transport failed"
+    assert proposal.metadata["counterfactual_selector_error"] == "RuntimeError: selector transport failed"
     assert proposal.metadata["proposal_drop_reason"] == "counterfactual_selector_error"
 
 
@@ -306,13 +306,15 @@ def test_selector_failure_in_journaled_batch_drops_only_that_job(tmp_path):
         choice = SimpleNamespace(message=message, finish_reason="stop")
         return SimpleNamespace(choices=[choice], model="m", system_fingerprint="fp", usage=None)
 
-    def run(fail_second_selector):
+    def run(fail_second_selector, fail_first_edit=False):
         selector_calls = {"n": 0}
+        edit_calls = {"n": 0}
 
         def completion(**kwargs):
             text = str(kwargs.get("messages"))
             if "## Direction for this edit" in text:
-                return resp("```\nNEW\n```")
+                edit_calls["n"] += 1
+                return resp(None if fail_first_edit and edit_calls["n"] == 1 else "```\nNEW\n```")
             if "## Counterfactual reflections" in text:
                 selector_calls["n"] += 1
                 return resp(None if fail_second_selector and selector_calls["n"] == 2 else sel)
@@ -323,7 +325,7 @@ def test_selector_failure_in_journaled_batch_drops_only_that_job(tmp_path):
         def batch_completion(**kwargs):
             return [completion(messages=messages) for messages in kwargs["messages"]]
 
-        journal = tmp_path / f"journal-{fail_second_selector}.sqlite3"
+        journal = tmp_path / f"journal-{fail_second_selector}-{fail_first_edit}.sqlite3"
         lm = LM("test/reflection", response_journal_path=str(journal), response_journal_namespace="opt")
         proposer = _make_proposer(reflection_strategy=CounterfactualReflectionLM(lm, rng=random.Random(0)))
         jobs = [
@@ -344,6 +346,26 @@ def test_selector_failure_in_journaled_batch_drops_only_that_job(tmp_path):
     assert second[3]["proposal_drop_reason"] == "counterfactual_selector_error"
     assert "counterfactual_selector_error" in second[3]
     assert all(out[0] == {"c": "NEW"} for out in run(fail_second_selector=False))
+
+    # The only edit left in the batch fails too: both jobs drop, and the run does not crash.
+    first, second = run(fail_second_selector=True, fail_first_edit=True)
+    assert first[0] == {} and first[3]["proposal_drop_reason"] == "edit_error"
+    assert second[3]["proposal_drop_reason"] == "counterfactual_selector_error"
+
+
+def test_single_job_counterfactual_failure_drops_with_reason():
+    class BrokenCounterfactualLM(DispatchLM):
+        def __call__(self, prompt):
+            if "counterfactual analysis of the failures" in prompt:
+                raise RuntimeError("cf transport failed")
+            return super().__call__(prompt)
+
+    lm = BrokenCounterfactualLM()
+    proposal, _ = CounterfactualReflectionLM(lm, rng=random.Random(0)).reflect(*_job())
+
+    assert proposal.new_texts == {}
+    assert proposal.metadata["proposal_drop_reason"] == "counterfactual_error"
+    assert len(lm.prompts) == 0
 
 
 def test_selector_record_keeps_raw_output_and_edit_failure_sets_drop_reason():

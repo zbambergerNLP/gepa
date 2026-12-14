@@ -14,9 +14,11 @@ For each reflection job, the proposer makes three language-model passes:
    reflection appended as the direction of the edit.
 
 When the counterfactual pass yields no parsable alternatives, the edit pass runs
-without a direction and the proposal records ``counterfactual_fallback``. When the
-counterfactual call itself fails, the job makes no proposal and records
-``counterfactual_error``. A pool with one idea uses it without a selector call.
+without a direction and the proposal records ``counterfactual_fallback``. When a
+counterfactual, selector or edit call fails with an error that is not fatal, only
+that job is dropped, and its metadata records ``proposal_drop_reason``. Fatal
+provider, journal and text-limit errors still stop the run. A pool with one idea
+uses it without a selector call.
 """
 
 from __future__ import annotations
@@ -301,6 +303,36 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
         if self.reflection_prompt_template is None:
             self.reflection_prompt_template = template
 
+    def _complete_or_drop(self, prompts: list[Any], messages_list: list[Any]) -> list[str | None]:
+        """Complete a pass so that a non-fatal failure drops only its own job.
+
+        The base helper raises for a single prompt. Here that would make the caller
+        retry per task after other calls in the batch were journaled, so the replay
+        order would no longer match. A single failed prompt returns ``None`` instead.
+
+        Args:
+            prompts: Rendered prompts, one per job.
+            messages_list: Chat messages, one per job.
+
+        Returns:
+            One output per prompt, or ``None`` for a prompt that failed.
+
+        Raises:
+            LMProviderError: The provider failed in a way that must stop the run.
+            ProviderIdentityMismatchError: The provider identity changed.
+            ResponseJournalError: A replay slot does not match its request.
+            TextLimitError: A prompt is longer than the text limits allow.
+        """
+        if len(prompts) != 1:
+            return self._batch_complete(prompts, messages_list)
+        try:
+            return self._batch_complete(prompts, messages_list)
+        except _FATAL_SELECTOR_ERRORS:
+            raise
+        except Exception as exc:
+            self._log(f"Counterfactual reflection call failed ({type(exc).__name__}: {exc}); dropping this job.")
+            return [None]
+
     def _select_idea(
         self, ideas: list[CounterfactualIdea], current_text: str, feedback: str
     ) -> tuple[CounterfactualIdea, dict[str, Any]]:
@@ -347,7 +379,7 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             candidate, dataset, (name,) = jobs[job_idx]
             template = COUNTERFACTUAL_PROMPT_TEMPLATE.replace("{n_alternatives}", str(self.n_alternatives))
             cf_rendered.append(self._render(candidate[name], dataset[name], template))
-        cf_outputs = self._batch_complete([r[0] for r in cf_rendered], [r[1] for r in cf_rendered])
+        cf_outputs = self._complete_or_drop([r[0] for r in cf_rendered], [r[1] for r in cf_rendered])
 
         edit_jobs: list[int] = []
         edit_rendered = []
@@ -375,9 +407,12 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
                 except Exception as exc:
                     # Raising here would make the caller retry per task after earlier batch calls
                     # were journaled, so the replay order would no longer match. Drop this job only.
-                    metadata["counterfactual_selector_error"] = str(exc)
+                    metadata["counterfactual_selector_error"] = f"{type(exc).__name__}: {exc}"
                     metadata["proposal_drop_reason"] = "counterfactual_selector_error"
-                    self._log(f"Counterfactual selection failed for component '{name}' ({exc}); skipping.")
+                    self._log(
+                        f"Counterfactual selection failed for component '{name}' ({type(exc).__name__}: {exc}); "
+                        "skipping."
+                    )
                     continue
                 metadata["counterfactual_choice"] = idea.menu_id
                 metadata["counterfactual_selector"] = selector_record
@@ -391,7 +426,7 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             edit_jobs.append(job_idx)
             edit_rendered.append((prompt, messages))
 
-        edit_outputs = self._batch_complete([r[0] for r in edit_rendered], [r[1] for r in edit_rendered])
+        edit_outputs = self._complete_or_drop([r[0] for r in edit_rendered], [r[1] for r in edit_rendered])
         for job_idx, (prompt, _messages), raw_output in zip(edit_jobs, edit_rendered, edit_outputs, strict=True):
             if raw_output is None:
                 proposals[job_idx].metadata["proposal_drop_reason"] = "edit_error"

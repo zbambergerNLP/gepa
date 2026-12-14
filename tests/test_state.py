@@ -271,6 +271,59 @@ def test_agent_state_rejected_proposals(run_dir):
     assert not (run_dir_path / "candidates").exists()
 
 
+def test_agent_state_rejected_siblings_get_own_dirs(run_dir):
+    """A fully rejected multi-proposal batch writes each sibling once.
+
+    The first rejected proposal is ``proposed_candidate`` and keeps the entry's
+    own dir; the others go to ``<id>-r<k>`` with their own minibatch scores.
+    """
+    seed = {"prompt": "hello"}
+    valset_out = ValsetEvaluation(
+        outputs_by_val_id={0: "out0"}, scores_by_val_id={0: 0.5}, objective_scores_by_val_id=None
+    )
+    state = state_mod.GEPAState(seed, valset_out)
+    state.total_num_evals = 10
+    state.num_full_ds_evals = 1
+    siblings = [
+        {
+            "candidate": {"prompt": f"attempt {k}"},
+            "parent_program_ids": [0],
+            "subsample_ids": [k],
+            "subsample_scores_before": [0.5],
+            "subsample_scores_after": [0.1 * k],
+        }
+        for k in range(3)
+    ]
+    state.full_program_trace.append({
+        "i": 4,
+        "iteration_id": "batch001",
+        "selected_program_candidate": 0,
+        "subsample_ids": [0],
+        "subsample_scores": [0.5],
+        "new_subsample_scores": [0.0],
+        "proposal_accepted": False,
+        "proposed_candidate": siblings[0]["candidate"],
+        "rejected_proposals": siblings,
+    })
+
+    state.save(run_dir, write_agent_state=True)
+
+    iterations = Path(str(run_dir)) / "iterations"
+    assert sorted(p.name for p in iterations.iterdir()) == ["batch001", "batch001-r1", "batch001-r2", "seed"]
+    assert (iterations / "batch001" / "components" / "prompt.txt").read_text() == "attempt 0"
+    for k in (1, 2):
+        sibling = iterations / f"batch001-r{k}"
+        meta = json.loads((sibling / "meta.json").read_text())
+        assert meta["iteration_id"] == f"batch001-r{k}"
+        assert meta["trace_i"] == 4
+        assert meta["accepted"] is False
+        assert meta["candidate_idx"] is None
+        assert meta["parent_iteration_ids"] == ["seed"]
+        assert meta["subsample_ids"] == [k]
+        assert meta["subsample_scores_after"] == [pytest.approx(0.1 * k)]
+        assert (sibling / "components" / "prompt.txt").read_text() == f"attempt {k}"
+
+
 def test_agent_state_e2e_writes_per_iteration_outputs_and_trajectories(run_dir):
     """Running the engine with write_agent_state=True writes per-iteration
     outputs/ and trajectories/ under iterations/<iter_id>/."""

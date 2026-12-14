@@ -701,6 +701,34 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                         self.revision_history_by_candidate[candidate_idx],
                     )
 
+            # Rejected siblings of a multi-proposal batch: one dir each, at
+            # ``<entry id>-r<k>`` (k = position among the batch's rejected
+            # proposals). In a fully rejected batch the first rejected proposal
+            # IS ``proposed_candidate``, already archived at the entry's own
+            # anchor above, so it is not written twice.
+            for k, record in enumerate(entry.get("rejected_proposals") or []):
+                if k == 0 and not candidate_indices:
+                    continue
+                base = f"iterations/{entry_iter_id}-r{k}"
+                if os.path.exists(os.path.join(run_dir, base, "meta.json")):
+                    continue
+                record_parents = record.get("parent_program_ids") or []
+                write(
+                    base,
+                    {
+                        "iteration_id": f"{entry_iter_id}-r{k}",
+                        "trace_i": trace_i,
+                        "accepted": False,
+                        "parent_iteration_ids": [cand_to_iter[p] for p in record_parents if p in cand_to_iter],
+                        "candidate_idx": None,
+                        "subsample_ids": record.get("subsample_ids"),
+                        "subsample_scores_before": record.get("subsample_scores_before"),
+                        "subsample_scores_after": record.get("subsample_scores_after"),
+                    },
+                    record.get("candidate"),
+                    None,
+                )
+
     def _save_components_dir(self, run_dir: str, base: str, components: dict[str, str]) -> None:
         """Write ``<base>/components/<stem>.txt`` plus ``_index.json``."""
         index_map: dict[str, str] = {}

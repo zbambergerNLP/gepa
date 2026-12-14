@@ -879,9 +879,19 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
         #    acceptance failures from selection drops (memoized verdicts keep
         #    the reasons truthful at zero extra criterion calls).
         selected_ids = {id(p) for p in selected}
+        rejected_records: list[dict[str, Any]] = []
         for proposal in proposals:
             if id(proposal) in selected_ids:
                 continue
+            rejected_records.append(
+                {
+                    "candidate": proposal.candidate,
+                    "parent_program_ids": list(proposal.parent_program_ids),
+                    "subsample_ids": try_json_serialize(proposal.subsample_indices),
+                    "subsample_scores_before": proposal.subsample_scores_before,
+                    "subsample_scores_after": proposal.subsample_scores_after,
+                }
+            )
             if any(proposal is d for d in duplicates):
                 self._report_rejected_proposal(
                     proposal,
@@ -892,6 +902,11 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
                 continue
             passed_acceptance = criterion.should_accept(proposal, state)
             self._report_rejected_proposal(proposal, iteration, state, dropped_by_selection=passed_acceptance)
+
+        # Every rejected sibling is archived under ``iterations/`` (not only
+        # ``proposals[0]``), so offline analyses see all proposals of the batch.
+        if self.write_agent_state and rejected_records:
+            trace_entry["rejected_proposals"] = rejected_records
 
         if not selected:
             if self.write_agent_state:

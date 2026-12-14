@@ -385,3 +385,50 @@ def test_stateful_acceptance_criterion_judged_once_per_proposal(tmp_path):
         if "not selected" not in e["reason"] and "Duplicate" not in e["reason"]
     ]
     assert all("every-other-call criterion" in e["reason"] for e in crit_rejects)
+
+
+@pytest.mark.parametrize(
+    "selection", [BestImprovement, AllImprovements], ids=["best-mixed-batches", "all-improvements"]
+)
+def test_write_agent_state_archives_every_rejected_sibling(tmp_path, selection):
+    """Every proposal of a multi-proposal batch gets an ``iterations/`` dir.
+
+    Before the fix only ``proposals[0]`` of a batch reached the trace, so the
+    rejected siblings of every batch were lost from ``iterations/``.
+    """
+    run_dir = tmp_path / "siblings"
+    log = _EventLog()
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=400,
+        sampling_strategy=SameParentSampling(n=4),
+        selection_strategy=selection(),
+        callbacks=[log],
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+    )
+    n_accepted = len(log.by["on_candidate_accepted"])
+    n_rejected = len(log.by["on_candidate_rejected"])
+    assert n_rejected > 0
+
+    metas = [json.loads(p.read_text()) for p in (run_dir / "iterations").glob("*/meta.json")]
+    # Iterations that proposed nothing keep their ``accepted: null`` dir; skip them.
+    proposals = [m for m in metas if not m.get("is_seed") and m["accepted"] is not None]
+    assert sum(1 for m in proposals if m["accepted"]) == n_accepted
+    assert sum(1 for m in proposals if m["accepted"] is False) == n_rejected
+
+    known_ids = {m["iteration_id"] for m in metas}
+    for meta in proposals:
+        assert len(meta["parent_iteration_ids"]) == 1
+        assert meta["parent_iteration_ids"][0] in known_ids
+        components = run_dir / "iterations" / meta["iteration_id"] / "components" / "system_prompt.txt"
+        assert components.read_text().startswith("LEVEL=")
+        if meta["accepted"] is False:
+            assert meta["subsample_scores_after"] is not None
+            assert meta["subsample_ids"]

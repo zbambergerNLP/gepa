@@ -894,11 +894,12 @@ _ADD_STATE_ATTRS = (
 def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, frontier_type, failing_step):
     """A failure part of the way through an add restores the whole state.
 
-    Val id 0 ties the seed (its front set and best outputs grow in place) and
-    val id 1 improves. The add then fails at the second val id, at the
+    Val id "x" ties the seed (its front set and best outputs grow in place) and
+    val id "a/b" improves. The add then fails at the second val id, at the
     objective front, or at the last cartesian key. Every list and frontier must
     equal its value before the add, and the add's best-output files are removed.
-    The run dir name has glob characters, so the cleanup must escape it.
+    The run dir name has glob characters, and the val id "a/b" writes to a
+    nested task dir, so the cleanup must build each exact path.
     """
     import copy
 
@@ -907,9 +908,9 @@ def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, 
 
     seed = {"system_prompt": "seed"}
     base = ValsetEvaluation(
-        outputs_by_val_id={0: "a", 1: "b"},
-        scores_by_val_id={0: 0.5, 1: 0.5},
-        objective_scores_by_val_id={0: {"acc": 0.5}, 1: {"acc": 0.5}},
+        outputs_by_val_id={"x": "a", "a/b": "b"},
+        scores_by_val_id={"x": 0.5, "a/b": 0.5},
+        objective_scores_by_val_id={"x": {"acc": 0.5}, "a/b": {"acc": 0.5}},
     )
     state = state_mod.GEPAState(seed, base, track_best_outputs=True, frontier_type=frontier_type)
     before = {name: copy.deepcopy(getattr(state, name)) for name in _ADD_STATE_ATTRS}
@@ -927,16 +928,16 @@ def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(state_mod.GEPAState, failing_step, fail_on_last_call)
     child = ValsetEvaluation(
-        outputs_by_val_id={0: "c", 1: "d"},
-        scores_by_val_id={0: 0.5, 1: 0.9},
-        objective_scores_by_val_id={0: {"acc": 0.5}, 1: {"acc": 0.9}},
+        outputs_by_val_id={"x": "c", "a/b": "d"},
+        scores_by_val_id={"x": 0.5, "a/b": 0.9},
+        objective_scores_by_val_id={"x": {"acc": 0.5}, "a/b": {"acc": 0.9}},
     )
     with pytest.raises(OSError, match="disk full"):
         state.update_state_with_new_program([0], {"system_prompt": "child"}, child, str(run_dir), 7, "it-1")
 
     assert {name: getattr(state, name) for name in _ADD_STATE_ATTRS} == before
     assert state.program_candidates == [seed]
-    assert not list(run_dir.glob("generated_best_outputs_valset/task_*/*_prog_1.json"))
+    assert not list(run_dir.rglob("*_prog_1.json"))
 
 
 def test_update_state_rejects_missing_objective_scores_before_changes(run_dir):

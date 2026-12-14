@@ -809,6 +809,13 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
         if new_idx not in indices:
             indices.append(new_idx)
 
+    def _note_reflective_candidate_pooled(self) -> None:
+        """Schedule a merge after a reflective candidate enters the pool."""
+        if self.merge_proposer is not None:
+            self.merge_proposer.last_iter_found_new_program = True
+            if self.merge_proposer.total_merges_tested < self.merge_proposer.max_merge_invocations:
+                self.merge_proposer.merges_due += 1
+
     def _run_reflective_batch(
         self,
         proposals: list[CandidateProposal],
@@ -851,6 +858,10 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
             _record_proposal_evals(trace_entry, proposals[0])
             trace_entry["proposed_candidate"] = proposals[0].candidate
             trace_entry["proposed_parent_program_ids"] = list(proposals[0].parent_program_ids)
+            # Until a candidate enters the pool, the entry is not accepted. This
+            # keeps the entry's own dir at ``accepted: false`` (like its rejected
+            # siblings) when selection, the full eval or the first add raises.
+            trace_entry["proposal_accepted"] = False
 
         # Every proposal of a multi-proposal batch is recorded with its batch
         # position, so the agent-state writer archives each one, not only
@@ -927,15 +938,7 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
             self._report_rejected_proposal(proposal, iteration, state, dropped_by_selection=passed_acceptance)
 
         if not selected:
-            if self.write_agent_state:
-                trace_entry["proposal_accepted"] = False
             return False
-
-        # Until a candidate enters the pool, the entry is not accepted. This keeps
-        # the entry's own dir at ``accepted: false`` (like its rejected
-        # siblings) when the full eval or the first add raises.
-        if self.write_agent_state:
-            trace_entry["proposal_accepted"] = False
 
         # 3) Full-valset eval of the selected candidates (one batched, read-only call).
         valset_evals = self._evaluate_programs_on_valset([p.candidate for p in selected], state)
@@ -969,9 +972,13 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
                 )
             except Exception:
                 # The add can fail after the candidate entered the pool. Mark it
-                # accepted anyway, so the writer archives the pool text at its anchor.
-                if self.write_agent_state and len(state.program_candidates) > pool_size:
-                    self._mark_batch_candidate_accepted(trace_entry, batch_records, proposal, pool_size)
+                # accepted anyway, so the writer archives the pool text at its
+                # anchor, and do the merge bookkeeping of a pooled candidate.
+                # ``on_candidate_accepted`` fires only for a completed add.
+                if len(state.program_candidates) > pool_size:
+                    if self.write_agent_state:
+                        self._mark_batch_candidate_accepted(trace_entry, batch_records, proposal, pool_size)
+                    self._note_reflective_candidate_pooled()
                 raise
             if self.write_agent_state:
                 # Set per candidate, so a later failure in this loop still
@@ -991,10 +998,7 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
                 ),
             )
             any_accepted = True
-            if self.merge_proposer is not None:
-                self.merge_proposer.last_iter_found_new_program = True
-                if self.merge_proposer.total_merges_tested < self.merge_proposer.max_merge_invocations:
-                    self.merge_proposer.merges_due += 1
+            self._note_reflective_candidate_pooled()
 
         if self.write_agent_state:
             trace_entry["proposal_accepted"] = any_accepted
@@ -1349,11 +1353,18 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
                                 except Exception:
                                     # The add can fail after the merged candidate
                                     # entered the pool. Mark it accepted anyway, so
-                                    # the writer archives it at this entry's anchor.
-                                    if self.write_agent_state and len(state.program_candidates) > pool_size:
-                                        self._mark_batch_candidate_accepted(
-                                            state.full_program_trace[-1], {}, proposal, pool_size
-                                        )
+                                    # the writer archives it at this entry's anchor,
+                                    # and count the merge attempt it used.
+                                    # ``on_merge_accepted`` fires only for a
+                                    # completed add.
+                                    if len(state.program_candidates) > pool_size:
+                                        if self.write_agent_state:
+                                            self._mark_batch_candidate_accepted(
+                                                state.full_program_trace[-1], {}, proposal, pool_size
+                                            )
+                                        self.merge_proposer.merges_due -= 1
+                                        self.merge_proposer.total_merges_tested += 1
+                                        proposal_accepted = True
                                     raise
                                 self.merge_proposer.merges_due -= 1
                                 self.merge_proposer.total_merges_tested += 1
@@ -1420,7 +1431,13 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
                     self.logger.log(f"Iteration {state.i + 1}: Reflective mutation did not propose a new candidate")
                     continue
 
-                proposal_accepted = self._run_reflective_batch(proposals, state)
+                pool_size = len(state.program_candidates)
+                try:
+                    proposal_accepted = self._run_reflective_batch(proposals, state)
+                except Exception:
+                    # A failed batch can still have added candidates to the pool.
+                    proposal_accepted = len(state.program_candidates) > pool_size
+                    raise
 
             except Exception as e:
                 self.logger.log(f"Iteration {state.i + 1}: Exception during optimization: {e}")

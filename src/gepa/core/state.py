@@ -2,14 +2,13 @@
 # https://github.com/gepa-ai/gepa
 
 import contextlib
-import glob
 import hashlib
 import json
 import os
 import re
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Generic, Literal, TypeAlias
@@ -1459,7 +1458,11 @@ class GEPAState(Generic[RolloutOutput, DataId]):
         Raises:
             TypeError: Proposal history metadata has invalid types.
             ValueError: Proposal history metadata has invalid roles, fields, or
-                snapshot lengths.
+                snapshot lengths, or an objective frontier gets no objective
+                scores. The objective check runs before any change.
+
+        Any exception restores the candidate lists, frontiers and best outputs,
+        and removes this add's best-output files, before it propagates.
         """
         # ``iteration_id`` is the on-disk iteration id for the proposal that
         # produced this candidate — the random anchor stamped on its trace
@@ -1492,7 +1495,9 @@ class GEPAState(Generic[RolloutOutput, DataId]):
         except BaseException:
             self._restore_candidate_state(snapshot)
             if run_dir is not None:
-                self._remove_best_output_files(run_dir, snapshot["program_candidates"])
+                self._remove_best_output_files(
+                    run_dir, snapshot["program_candidates"], valset_evaluation.scores_by_val_id
+                )
             raise
 
     _CANDIDATE_LISTS: ClassVar[tuple[str, ...]] = (
@@ -1537,24 +1542,23 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                 current.clear()
                 current.update(snapshot[name])
 
-    def _remove_best_output_files(self, run_dir: str, program_idx: ProgramIdx) -> None:
+    def _remove_best_output_files(self, run_dir: str, program_idx: ProgramIdx, val_ids: Iterable[DataId]) -> None:
         """Remove the best-output files that a rolled-back add wrote.
 
         A later candidate gets the same index, so a file left behind would
-        name it as a best output that it never was.
+        name it as a best output that it never was. The paths are built the
+        same way as in ``_update_pareto_front_for_val_id``.
         """
-        pattern = os.path.join(
-            glob.escape(run_dir),
-            "generated_best_outputs_valset",
-            "task_*",
-            f"iter_{self.i + 1}_prog_{program_idx}.json",
-        )
         # A cleanup error must not hide the error that started the rollback.
-        for path in glob.glob(pattern):
+        for val_id in val_ids:
+            task_dir = os.path.join(run_dir, "generated_best_outputs_valset", f"task_{val_id}")
+            path = os.path.join(task_dir, f"iter_{self.i + 1}_prog_{program_idx}.json")
+            if not os.path.exists(path):
+                continue
             with contextlib.suppress(OSError):
                 os.remove(path)
             with contextlib.suppress(OSError):
-                os.rmdir(os.path.dirname(path))  # only if the task dir is now empty
+                os.rmdir(task_dir)  # only if the task dir is now empty
 
     def _append_new_program(
         self,

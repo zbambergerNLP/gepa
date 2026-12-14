@@ -891,15 +891,19 @@ _ADD_STATE_ATTRS = (
         ("cartesian", "_update_pareto_front_for_cartesian"),
     ],
 )
-def test_update_state_with_new_program_is_all_or_nothing(run_dir, monkeypatch, frontier_type, failing_step):
+def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, frontier_type, failing_step):
     """A failure part of the way through an add restores the whole state.
 
     Val id 0 ties the seed (its front set and best outputs grow in place) and
     val id 1 improves. The add then fails at the second val id, at the
     objective front, or at the last cartesian key. Every list and frontier must
     equal its value before the add, and the add's best-output files are removed.
+    The run dir name has glob characters, so the cleanup must escape it.
     """
     import copy
+
+    run_dir = tmp_path / "run[1]"
+    run_dir.mkdir()
 
     seed = {"system_prompt": "seed"}
     base = ValsetEvaluation(

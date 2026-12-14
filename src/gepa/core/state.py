@@ -1549,10 +1549,12 @@ class GEPAState(Generic[RolloutOutput, DataId]):
             "task_*",
             f"iter_{self.i + 1}_prog_{program_idx}.json",
         )
+        # A cleanup error must not hide the error that started the rollback.
         for path in glob.glob(pattern):
-            os.remove(path)
             with contextlib.suppress(OSError):
-                os.rmdir(os.path.dirname(path))  # only when this add made the task dir
+                os.remove(path)
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.dirname(path))  # only if the task dir is now empty
 
     def _append_new_program(
         self,

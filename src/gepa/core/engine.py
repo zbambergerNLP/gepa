@@ -1338,12 +1338,23 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
 
                             if new_sum >= max(parent_sums):
                                 # ACCEPTED: consume one merge attempt and record it
-                                new_idx, _ = self._run_full_eval_and_add(
-                                    new_program=proposal.candidate,
-                                    state=state,
-                                    parent_program_idx=proposal.parent_program_ids,
-                                    proposal_metadata=proposal.metadata,
-                                )
+                                pool_size = len(state.program_candidates)
+                                try:
+                                    new_idx, _ = self._run_full_eval_and_add(
+                                        new_program=proposal.candidate,
+                                        state=state,
+                                        parent_program_idx=proposal.parent_program_ids,
+                                        proposal_metadata=proposal.metadata,
+                                    )
+                                except Exception:
+                                    # The add can fail after the merged candidate
+                                    # entered the pool. Mark it accepted anyway, so
+                                    # the writer archives it at this entry's anchor.
+                                    if self.write_agent_state and len(state.program_candidates) > pool_size:
+                                        self._mark_batch_candidate_accepted(
+                                            state.full_program_trace[-1], {}, proposal, pool_size
+                                        )
+                                    raise
                                 self.merge_proposer.merges_due -= 1
                                 self.merge_proposer.total_merges_tested += 1
                                 proposal_accepted = True

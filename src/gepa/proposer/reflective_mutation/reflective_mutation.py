@@ -891,7 +891,8 @@ class ReflectiveMutationProposer:
                 # The legacy keys describe the first proposal. When an earlier
                 # task gave no proposal, its parent and minibatch would not
                 # match these scores, so take them from the same task. The
-                # tracker gets the same parent below, with the scores.
+                # tracker's ``selected_program_candidate`` stays the sampled
+                # parent (task 0), logged once above with the log line.
                 first_proposal_task = first_child[0]
                 state.full_program_trace[-1]["selected_program_candidate"] = first_proposal_task.parent_idx
                 state.full_program_trace[-1]["subsample_ids"] = first_proposal_task.minibatch_ids
@@ -907,7 +908,6 @@ class ReflectiveMutationProposer:
                         "new_subsample_score": subsample_after,
                         "subsample/before": subsample_before,
                         "subsample/after": subsample_after,
-                        "selected_program_candidate": first_proposal_task.parent_idx,
                         "total_metric_calls": state.total_num_evals,
                     },
                     step=i,

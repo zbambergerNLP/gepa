@@ -306,11 +306,16 @@ def test_selector_failure_in_journaled_batch_drops_only_that_job(tmp_path):
         choice = SimpleNamespace(message=message, finish_reason="stop")
         return SimpleNamespace(choices=[choice], model="m", system_fingerprint="fp", usage=None)
 
-    def run(fail_second_selector, fail_first_edit=False):
+    live_calls = {"n": 0}
+
+    def run(fail_second_selector, fail_first_edit=False, replay=False):
         selector_calls = {"n": 0}
         edit_calls = {"n": 0}
 
         def completion(**kwargs):
+            live_calls["n"] += 1
+            if replay:
+                raise AssertionError("a resumed run must not call the model")
             text = str(kwargs.get("messages"))
             if "## Direction for this edit" in text:
                 edit_calls["n"] += 1
@@ -323,6 +328,8 @@ def test_selector_failure_in_journaled_batch_drops_only_that_job(tmp_path):
             return resp("```\nNEW\n```")
 
         def batch_completion(**kwargs):
+            if replay:
+                raise AssertionError("a resumed run must not call the model")
             return [completion(messages=messages) for messages in kwargs["messages"]]
 
         journal = tmp_path / f"journal-{fail_second_selector}-{fail_first_edit}.sqlite3"
@@ -351,6 +358,20 @@ def test_selector_failure_in_journaled_batch_drops_only_that_job(tmp_path):
     first, second = run(fail_second_selector=True, fail_first_edit=True)
     assert first[0] == {} and first[3]["proposal_drop_reason"] == "edit_error"
     assert second[3]["proposal_drop_reason"] == "counterfactual_selector_error"
+
+    # Resuming an iteration on the same journal replays the drops without a model call.
+    for fail_first_edit in (False, True):
+        recorded = run(fail_second_selector=True, fail_first_edit=fail_first_edit)
+        live_calls["n"] = 0
+        replayed = run(fail_second_selector=True, fail_first_edit=fail_first_edit, replay=True)
+        assert live_calls["n"] == 0
+        assert [out[:3] for out in replayed] == [out[:3] for out in recorded]
+        assert [out[3].get("proposal_drop_reason") for out in replayed] == [
+            out[3].get("proposal_drop_reason") for out in recorded
+        ]
+        assert [out[3].get("counterfactual_selector_error") for out in replayed] == [
+            out[3].get("counterfactual_selector_error") for out in recorded
+        ]
 
 
 def test_single_job_counterfactual_failure_drops_with_reason():
@@ -416,3 +437,15 @@ def test_dropped_counterfactual_proposal_still_reaches_callbacks():
     assert events[0]["metadata"]["proposal_drop_reason"] == "counterfactual_selector_error"
     assert events[0]["metadata"]["counterfactual_pool"]
     assert list(state.revision_history_by_candidate[0]) == []
+
+
+@pytest.mark.parametrize("tau", [0.0, -0.1, 1.5])
+def test_tau_outside_unit_interval_is_rejected(tau):
+    with pytest.raises(ValueError, match="tau"):
+        CounterfactualReflectionLM(DispatchLM(), tau=tau)
+
+
+def test_direction_is_added_as_a_user_message_when_the_prompt_has_none():
+    prompt, messages = CounterfactualReflectionLM._append_direction([{"role": "system", "content": "S"}], "DIR")
+    assert prompt[-1] == {"role": "user", "content": "DIR"}
+    assert messages == prompt

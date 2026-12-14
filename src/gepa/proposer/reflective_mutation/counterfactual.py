@@ -17,13 +17,16 @@ When the counterfactual pass yields no parsable alternatives, the edit pass runs
 without a direction and the proposal records ``counterfactual_fallback``. When a
 counterfactual, selector or edit call fails with an error that is not fatal, only
 that job is dropped, and its metadata records ``proposal_drop_reason``. Fatal
-provider, journal and text-limit errors still stop the run. A pool with one idea
-uses it without a selector call.
+provider, journal and text-limit errors still stop the run. With a response
+journal, each such failure is recorded at its slot, so a resumed iteration replays
+the same drop instead of calling the model again. A pool with one idea uses it
+without a selector call.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import random
 import re
 from dataclasses import dataclass
@@ -36,7 +39,7 @@ from gepa.proposer.reflective_mutation.reflection_lm import (
     ReflectionProposal,
     StatelessReflectionLM,
 )
-from gepa.response_journal import ResponseJournalError
+from gepa.response_journal import ACTIVE_RESPONSE_JOURNAL_SCOPE, ResponseJournalError
 from gepa.strategies.action_space import DEFAULT_VERBALIZED_ACTION_K, VerbalizedActionSelector
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.text_limits import TextLimitError, TextLimits
@@ -44,8 +47,102 @@ from gepa.strategies.text_limits import TextLimitError, TextLimits
 COUNTERFACTUAL_POLICY_VERSION = 2
 DEFAULT_COUNTERFACTUAL_ALTERNATIVES = 3
 
-# Errors that must stop the run; any other selector error only drops its own job.
-_FATAL_SELECTOR_ERRORS = (LMProviderError, ProviderIdentityMismatchError, ResponseJournalError, TextLimitError)
+# Errors that must stop the run; any other counterfactual, selector or edit error only drops its own job.
+_FATAL_ERRORS = (LMProviderError, ProviderIdentityMismatchError, ResponseJournalError, TextLimitError)
+_FAILURE_SCOPE_SUFFIX = "/counterfactual-failures"
+
+
+class ReplayedLMFailureError(RuntimeError):
+    """A failure that a previous run recorded for this journal slot, raised again on resume."""
+
+
+def describe_failure(exc: BaseException) -> str:
+    """Name a dropped call's failure the same way in a live run and in a replay.
+
+    Args:
+        exc: The failure.
+
+    Returns:
+        ``"<Type>: <message>"``, or the recorded text for a replayed failure.
+    """
+    return str(exc) if isinstance(exc, ReplayedLMFailureError) else f"{type(exc).__name__}: {exc}"
+
+
+class _FailureJournaledLM:
+    """Record non-fatal call failures in the response journal so a resume replays them.
+
+    A journaled LM advances its slot only after a call succeeds. A failed call that
+    drops one job would let the next call take its slot, so a resumed run that
+    reaches the failed call again would find another request there. This wrapper
+    stores each such failure in a separate scope at the same slot, skips the slot,
+    and on resume raises the recorded failure again instead of calling the model.
+    Without an active journal it only forwards calls.
+    """
+
+    def __init__(self, lm: LanguageModel):
+        self._inner: Any = lm
+        if callable(getattr(lm, "batch_complete", None)):
+            self.batch_complete = self._batch_complete
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _journal_slot(self) -> tuple[Any, str, int] | None:
+        journal = getattr(self._inner, "_response_journal", None)
+        scope = ACTIVE_RESPONSE_JOURNAL_SCOPE.get()
+        if (
+            journal is None
+            or scope is None
+            or not callable(getattr(self._inner, "response_journal_cursor_state", None))
+        ):
+            return None
+        return journal, scope, self._inner.response_journal_cursor_state().get(scope, 0)
+
+    @staticmethod
+    def _digest(prompt: Any) -> str:
+        messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
+        rendered = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str)
+        return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+    def __call__(self, prompt: Any) -> str:
+        slot = self._journal_slot()
+        if slot is None:
+            return self._inner(prompt)
+        journal, scope, ordinal = slot
+        failure_scope = scope + _FAILURE_SCOPE_SUFFIX
+        digest = self._digest(prompt)
+        recorded = journal.load(failure_scope, ordinal, digest)
+        if recorded is not None:
+            self._skip_slot(scope, ordinal)
+            raise ReplayedLMFailureError(str(recorded.get("error", "")))
+        try:
+            return self._inner(prompt)
+        except _FATAL_ERRORS:
+            raise
+        except Exception as exc:
+            if self._inner.response_journal_cursor_state().get(scope, 0) == ordinal:
+                usage = {"cost": 0.0, "tokens_in": 0, "tokens_out": 0}
+                journal.store(failure_scope, ordinal, digest, {"error": describe_failure(exc), "usage": usage})
+                self._skip_slot(scope, ordinal)
+            raise
+
+    def _batch_complete(self, messages_list: list[Any]) -> list[str]:
+        # A journaled batch uses one slot per prompt, the same slots its per-prompt
+        # fallback uses. If an earlier run recorded a failure at one of them, skip the
+        # batch so the fallback replays that failure instead of calling the model again.
+        slot = self._journal_slot()
+        if slot is not None:
+            journal, scope, ordinal = slot
+            for index, messages in enumerate(messages_list):
+                if journal.load(scope + _FAILURE_SCOPE_SUFFIX, ordinal + index, self._digest(messages)) is not None:
+                    raise ReplayedLMFailureError("A recorded failure needs per-prompt replay.")
+        return self._inner.batch_complete(messages_list)
+
+    def _skip_slot(self, scope: str, ordinal: int) -> None:
+        state = self._inner.response_journal_cursor_state()
+        state[scope] = ordinal + 1
+        self._inner.restore_response_journal_cursor_state(state)
+
 
 COUNTERFACTUAL_PROMPT_TEMPLATE = """I provided an assistant with the following instructions to perform a task for me:
 ```
@@ -255,7 +352,7 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             gets ``text_limits``, pass the same value here; a mismatch raises.
 
     Raises:
-        ValueError: ``n_alternatives`` or ``k`` is below one.
+        ValueError: ``n_alternatives`` or ``k`` is below one, or ``tau`` is outside (0, 1].
     """
 
     def __init__(
@@ -274,8 +371,10 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             raise ValueError("n_alternatives must be at least 1")
         if k < 1:
             raise ValueError("k must be at least 1")
+        if tau is not None and not 0 < tau <= 1:
+            raise ValueError("tau must be in (0, 1]")
         super().__init__(
-            lm,
+            _FailureJournaledLM(lm),
             reflection_prompt_template=reflection_prompt_template,
             logger=logger,
             rng=rng,
@@ -327,10 +426,10 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             return self._batch_complete(prompts, messages_list)
         try:
             return self._batch_complete(prompts, messages_list)
-        except _FATAL_SELECTOR_ERRORS:
+        except _FATAL_ERRORS:
             raise
         except Exception as exc:
-            self._log(f"Counterfactual reflection call failed ({type(exc).__name__}: {exc}); dropping this job.")
+            self._log(f"Counterfactual reflection call failed ({describe_failure(exc)}); dropping this job.")
             return [None]
 
     def _select_idea(
@@ -402,16 +501,15 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
                 feedback = self._summarize_feedback({name: dataset[name]}, self.text_limits.stateless_feedback_chars)
                 try:
                     idea, selector_record = self._select_idea(ideas, candidate[name], feedback)
-                except _FATAL_SELECTOR_ERRORS:
+                except _FATAL_ERRORS:
                     raise
                 except Exception as exc:
                     # Raising here would make the caller retry per task after earlier batch calls
                     # were journaled, so the replay order would no longer match. Drop this job only.
-                    metadata["counterfactual_selector_error"] = f"{type(exc).__name__}: {exc}"
+                    metadata["counterfactual_selector_error"] = describe_failure(exc)
                     metadata["proposal_drop_reason"] = "counterfactual_selector_error"
                     self._log(
-                        f"Counterfactual selection failed for component '{name}' ({type(exc).__name__}: {exc}); "
-                        "skipping."
+                        f"Counterfactual selection failed for component '{name}' ({describe_failure(exc)}); skipping."
                     )
                     continue
                 metadata["counterfactual_choice"] = idea.menu_id
@@ -457,6 +555,8 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
                     else:
                         content.append({"type": "text", "text": suffix})
                     break
+            else:
+                prompt = [*prompt, {"role": "user", "content": suffix}]
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
         return prompt, messages
 

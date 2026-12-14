@@ -895,12 +895,14 @@ def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, 
     """A failure part of the way through an add restores the whole state.
 
     Val id "x" ties the seed (its front set and best outputs grow in place) and
-    val id "a/b" improves. The add then fails at the second val id, at the
+    val ids "a/b" and "n/c" improve. The add then fails at the last val id, at the
     objective front, or at the last cartesian key. Every list and frontier must
     equal its value before the add, and the add's best-output files are removed.
     The run dir name has glob characters, and the val id "a/b" writes to a
     nested task dir, so the cleanup must build each exact path. The cleanup
     must keep the files that other candidates wrote to the same task dirs.
+    Val id "n/c" has no task dir before the add, so the cleanup must remove
+    the dirs that the add made for it.
     """
     import copy
 
@@ -915,16 +917,16 @@ def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, 
 
     seed = {"system_prompt": "seed"}
     base = ValsetEvaluation(
-        outputs_by_val_id={"x": "a", "a/b": "b"},
-        scores_by_val_id={"x": 0.5, "a/b": 0.5},
-        objective_scores_by_val_id={"x": {"acc": 0.5}, "a/b": {"acc": 0.5}},
+        outputs_by_val_id={"x": "a", "a/b": "b", "n/c": "e"},
+        scores_by_val_id={"x": 0.5, "a/b": 0.5, "n/c": 0.5},
+        objective_scores_by_val_id={"x": {"acc": 0.5}, "a/b": {"acc": 0.5}, "n/c": {"acc": 0.5}},
     )
     state = state_mod.GEPAState(seed, base, track_best_outputs=True, frontier_type=frontier_type)
     before = {name: copy.deepcopy(getattr(state, name)) for name in _ADD_STATE_ATTRS}
 
     real_step = getattr(state_mod.GEPAState, failing_step)
     # The objective front updates once per add; the other steps once per val id.
-    last_call = 1 if failing_step == "_update_objective_pareto_front" else 2
+    last_call = 1 if failing_step == "_update_objective_pareto_front" else 3
     calls = []
 
     def fail_on_last_call(self, *args, **kwargs):
@@ -935,9 +937,9 @@ def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(state_mod.GEPAState, failing_step, fail_on_last_call)
     child = ValsetEvaluation(
-        outputs_by_val_id={"x": "c", "a/b": "d"},
-        scores_by_val_id={"x": 0.5, "a/b": 0.9},
-        objective_scores_by_val_id={"x": {"acc": 0.5}, "a/b": {"acc": 0.9}},
+        outputs_by_val_id={"x": "c", "a/b": "d", "n/c": "f"},
+        scores_by_val_id={"x": 0.5, "a/b": 0.9, "n/c": 0.9},
+        objective_scores_by_val_id={"x": {"acc": 0.5}, "a/b": {"acc": 0.9}, "n/c": {"acc": 0.9}},
     )
     with pytest.raises(OSError, match="disk full"):
         state.update_state_with_new_program([0], {"system_prompt": "child"}, child, str(run_dir), 7, "it-1")
@@ -946,6 +948,27 @@ def test_update_state_with_new_program_is_all_or_nothing(tmp_path, monkeypatch, 
     assert state.program_candidates == [seed]
     assert not list(run_dir.rglob("*_prog_1.json"))
     assert all(path.exists() for path in kept)
+    assert not (run_dir / "generated_best_outputs_valset" / "task_n").exists()
+
+
+def test_rolled_back_add_keeps_best_outputs_root(tmp_path, monkeypatch):
+    """The cleanup stops at ``generated_best_outputs_valset``, even when it is empty."""
+    root = tmp_path / "generated_best_outputs_valset"
+    root.mkdir()
+    base = ValsetEvaluation(outputs_by_val_id={"n/c": "a"}, scores_by_val_id={"n/c": 0.5})
+    state = state_mod.GEPAState({"system_prompt": "seed"}, base, track_best_outputs=True)
+    real_step = state_mod.GEPAState._update_pareto_front_for_val_id
+
+    def fail_after_write(self, *args, **kwargs):
+        real_step(self, *args, **kwargs)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(state_mod.GEPAState, "_update_pareto_front_for_val_id", fail_after_write)
+    child = ValsetEvaluation(outputs_by_val_id={"n/c": "c"}, scores_by_val_id={"n/c": 0.9})
+    with pytest.raises(OSError, match="disk full"):
+        state.update_state_with_new_program([0], {"system_prompt": "child"}, child, str(tmp_path), 1, "it-1")
+    assert root.is_dir()
+    assert not list(root.iterdir())
 
 
 def test_update_state_rejects_missing_objective_scores_before_changes(monkeypatch):

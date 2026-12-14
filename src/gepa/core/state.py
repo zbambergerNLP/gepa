@@ -1547,18 +1547,25 @@ class GEPAState(Generic[RolloutOutput, DataId]):
 
         A later candidate gets the same index, so a file left behind would
         name it as a best output that it never was. The paths are built the
-        same way as in ``_update_pareto_front_for_val_id``.
+        same way as in ``_update_pareto_front_for_val_id``. Task dirs that are
+        empty after the removal are removed too, up to (not including)
+        ``generated_best_outputs_valset``. A nested val id such as ``"a/b"``
+        has more than one such dir.
         """
+        root = os.path.join(run_dir, "generated_best_outputs_valset")
         # A cleanup error must not hide the error that started the rollback.
         for val_id in val_ids:
-            task_dir = os.path.join(run_dir, "generated_best_outputs_valset", f"task_{val_id}")
+            task_dir = os.path.join(root, f"task_{val_id}")
             path = os.path.join(task_dir, f"iter_{self.i + 1}_prog_{program_idx}.json")
             if not os.path.exists(path):
                 continue
             with contextlib.suppress(OSError):
                 os.remove(path)
+            # rmdir fails on a dir that is not empty, which ends the walk.
             with contextlib.suppress(OSError):
-                os.rmdir(task_dir)  # only if the task dir is now empty
+                while os.path.normpath(task_dir) != os.path.normpath(root):
+                    os.rmdir(task_dir)
+                    task_dir = os.path.dirname(task_dir)
 
     def _append_new_program(
         self,

@@ -26,9 +26,9 @@ without a selector call.
 from __future__ import annotations
 
 import hashlib
-import json
 import random
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,7 +39,7 @@ from gepa.proposer.reflective_mutation.reflection_lm import (
     ReflectionProposal,
     StatelessReflectionLM,
 )
-from gepa.response_journal import ACTIVE_RESPONSE_JOURNAL_SCOPE, ResponseJournalError
+from gepa.response_journal import ACTIVE_RESPONSE_JOURNAL_SCOPE, ResponseJournalError, canonical_request_digest
 from gepa.strategies.action_space import DEFAULT_VERBALIZED_ACTION_K, VerbalizedActionSelector
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.text_limits import TextLimitError, TextLimits
@@ -50,6 +50,9 @@ DEFAULT_COUNTERFACTUAL_ALTERNATIVES = 3
 # Errors that must stop the run; any other counterfactual, selector or edit error only drops its own job.
 _FATAL_ERRORS = (LMProviderError, ProviderIdentityMismatchError, ResponseJournalError, TextLimitError)
 _FAILURE_SCOPE_SUFFIX = "/counterfactual-failures"
+# Attributes through which simple LM wrappers (e.g. ``TrackingLM._fn``) hold the LM they wrap.
+_WRAPPED_LM_ATTRIBUTES = ("_inner", "lm", "_lm", "_fn")
+_MAX_WRAPPER_DEPTH = 8
 
 
 class ReplayedLMFailureError(RuntimeError):
@@ -81,67 +84,89 @@ class _FailureJournaledLM:
 
     def __init__(self, lm: LanguageModel):
         self._inner: Any = lm
+        # Journaled calls already run one at a time inside the LM; this lock also
+        # covers the failure record and the cursor update around each call.
+        self._lock = threading.RLock()
         if callable(getattr(lm, "batch_complete", None)):
             self.batch_complete = self._batch_complete
 
     def __getattr__(self, name: str) -> Any:
+        if name == "_inner":
+            raise AttributeError(name)
         return getattr(self._inner, name)
 
-    def _journal_slot(self) -> tuple[Any, str, int] | None:
-        journal = getattr(self._inner, "_response_journal", None)
+    def _journaled_lm(self) -> Any | None:
+        """Find the LM that owns the response journal, also behind simple wrappers."""
+        current = self._inner
+        for _ in range(_MAX_WRAPPER_DEPTH):
+            if getattr(current, "_response_journal", None) is not None:
+                return current
+            current = next(
+                (getattr(current, attr) for attr in _WRAPPED_LM_ATTRIBUTES if getattr(current, attr, None) is not None),
+                None,
+            )
+            if current is None:
+                return None
+        return None
+
+    def _journal_slot(self) -> tuple[Any, Any, str, int] | None:
         scope = ACTIVE_RESPONSE_JOURNAL_SCOPE.get()
-        if (
-            journal is None
-            or scope is None
-            or not callable(getattr(self._inner, "response_journal_cursor_state", None))
-        ):
+        if scope is None:
             return None
-        return journal, scope, self._inner.response_journal_cursor_state().get(scope, 0)
+        owner = self._journaled_lm()
+        if owner is None or not callable(getattr(owner, "response_journal_cursor_state", None)):
+            return None
+        return owner, owner._response_journal, scope, owner.response_journal_cursor_state().get(scope, 0)
 
     @staticmethod
-    def _digest(prompt: Any) -> str:
+    def _digest(owner: Any, prompt: Any) -> str:
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
-        rendered = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str)
-        return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+        # Same canonical form as the LM's own journal digest: it raises TypeError on
+        # a value without a stable JSON form instead of hashing its repr.
+        return canonical_request_digest({"model": getattr(owner, "model", None), "messages": messages})
 
     def __call__(self, prompt: Any) -> str:
-        slot = self._journal_slot()
-        if slot is None:
-            return self._inner(prompt)
-        journal, scope, ordinal = slot
-        failure_scope = scope + _FAILURE_SCOPE_SUFFIX
-        digest = self._digest(prompt)
-        recorded = journal.load(failure_scope, ordinal, digest)
-        if recorded is not None:
-            self._skip_slot(scope, ordinal)
-            raise ReplayedLMFailureError(str(recorded.get("error", "")))
-        try:
-            return self._inner(prompt)
-        except _FATAL_ERRORS:
-            raise
-        except Exception as exc:
-            if self._inner.response_journal_cursor_state().get(scope, 0) == ordinal:
-                usage = {"cost": 0.0, "tokens_in": 0, "tokens_out": 0}
-                journal.store(failure_scope, ordinal, digest, {"error": describe_failure(exc), "usage": usage})
-                self._skip_slot(scope, ordinal)
-            raise
+        with self._lock:
+            slot = self._journal_slot()
+            if slot is None:
+                return self._inner(prompt)
+            owner, journal, scope, ordinal = slot
+            failure_scope = scope + _FAILURE_SCOPE_SUFFIX
+            digest = self._digest(owner, prompt)
+            recorded = journal.load(failure_scope, ordinal, digest)
+            if recorded is not None:
+                self._skip_slot(owner, scope, ordinal)
+                raise ReplayedLMFailureError(str(recorded.get("error", "")))
+            try:
+                return self._inner(prompt)
+            except _FATAL_ERRORS:
+                raise
+            except Exception as exc:
+                if owner.response_journal_cursor_state().get(scope, 0) == ordinal:
+                    usage = {"cost": 0.0, "tokens_in": 0, "tokens_out": 0}
+                    journal.store(failure_scope, ordinal, digest, {"error": describe_failure(exc), "usage": usage})
+                    self._skip_slot(owner, scope, ordinal)
+                raise
 
     def _batch_complete(self, messages_list: list[Any]) -> list[str]:
         # A journaled batch uses one slot per prompt, the same slots its per-prompt
         # fallback uses. If an earlier run recorded a failure at one of them, skip the
         # batch so the fallback replays that failure instead of calling the model again.
-        slot = self._journal_slot()
-        if slot is not None:
-            journal, scope, ordinal = slot
-            for index, messages in enumerate(messages_list):
-                if journal.load(scope + _FAILURE_SCOPE_SUFFIX, ordinal + index, self._digest(messages)) is not None:
-                    raise ReplayedLMFailureError("A recorded failure needs per-prompt replay.")
-        return self._inner.batch_complete(messages_list)
+        with self._lock:
+            slot = self._journal_slot()
+            if slot is not None:
+                owner, journal, scope, ordinal = slot
+                for index, messages in enumerate(messages_list):
+                    digest = self._digest(owner, messages)
+                    if journal.load(scope + _FAILURE_SCOPE_SUFFIX, ordinal + index, digest) is not None:
+                        raise ReplayedLMFailureError("A recorded failure needs per-prompt replay.")
+            return self._inner.batch_complete(messages_list)
 
-    def _skip_slot(self, scope: str, ordinal: int) -> None:
-        state = self._inner.response_journal_cursor_state()
+    @staticmethod
+    def _skip_slot(owner: Any, scope: str, ordinal: int) -> None:
+        state = owner.response_journal_cursor_state()
         state[scope] = ordinal + 1
-        self._inner.restore_response_journal_cursor_state(state)
+        owner.restore_response_journal_cursor_state(state)
 
 
 COUNTERFACTUAL_PROMPT_TEMPLATE = """I provided an assistant with the following instructions to perform a task for me:

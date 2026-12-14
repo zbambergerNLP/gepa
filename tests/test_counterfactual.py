@@ -449,3 +449,94 @@ def test_direction_is_added_as_a_user_message_when_the_prompt_has_none():
     prompt, messages = CounterfactualReflectionLM._append_direction([{"role": "system", "content": "S"}], "DIR")
     assert prompt[-1] == {"role": "user", "content": "DIR"}
     assert messages == prompt
+
+
+def _run_journaled_batch(path, policy, live_log, wrap=None):
+    """Run 2 counterfactual jobs on a real journaled LM; ``policy(kind, job, attempt)`` gives each reply."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from gepa.lm import LM
+    from gepa.response_journal import response_journal_scope
+    from tests.test_reflection_lm import _make_proposer, _reflective_dataset
+
+    counts: dict = {}
+
+    def completion(**kwargs):
+        text = str(kwargs.get("messages"))
+        if "## Direction for this edit" in text:
+            kind = "edit"
+        elif "## Counterfactual reflections" in text:
+            kind = "sel"
+        elif "counterfactual analysis of the failures" in text:
+            kind = "cf"
+        else:
+            kind = "plain"
+        job = "left" if "left" in text else "right"
+        counts[(kind, job)] = counts.get((kind, job), 0) + 1
+        live_log.append((kind, job))
+        message = SimpleNamespace(content=policy(kind, job, counts[(kind, job)]), reasoning_content="", tool_calls=[])
+        choice = SimpleNamespace(message=message, finish_reason="stop")
+        return SimpleNamespace(choices=[choice], model="m", system_fingerprint="fp", usage=None)
+
+    def batch_completion(**kwargs):
+        return [completion(messages=messages) for messages in kwargs["messages"]]
+
+    lm = LM("test/reflection", response_journal_path=str(path), response_journal_namespace="opt")
+    strategy = CounterfactualReflectionLM(wrap(lm) if wrap else lm, rng=random.Random(0))
+    proposer = _make_proposer(reflection_strategy=strategy)
+    jobs = [({"c": side}, _reflective_dataset(["c"]), ["c"]) for side in ("left", "right")]
+    with (
+        patch("litellm.completion", side_effect=completion),
+        patch("litellm.batch_completion", side_effect=batch_completion),
+        patch("litellm.completion_cost", return_value=0.0),
+        response_journal_scope("optimizer-iteration-1"),
+    ):
+        return proposer._propose_texts_batch_safe(jobs)
+
+
+def _journal_reply(kind, job, attempt):
+    cf = (
+        "<trace><decisive_step>s</decisive_step>"
+        "<alternative><action>a</action><reflection>r1</reflection></alternative>"
+        "<alternative><action>b</action><reflection>r2</reflection></alternative></trace>"
+    )
+    sel = (
+        "<candidate><action>t1.a1</action><probability>0.7</probability></candidate>"
+        "<candidate><action>t1.a2</action><probability>0.3</probability></candidate>"
+    )
+    return {"cf": cf, "sel": sel}.get(kind, "```\nNEW\n```")
+
+
+def _no_live_call(kind, job, attempt):
+    raise AssertionError("a resumed run must not call the model")
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_resume_replays_a_failed_slot_of_a_batch_without_a_model_call(tmp_path, wrapped):
+    """A resumed batch with a recorded failure falls back per prompt and replays the drop."""
+    from gepa.lm import TrackingLM
+
+    def fail_right_counterfactual(kind, job, attempt):
+        return None if kind == "cf" and job == "right" else _journal_reply(kind, job, attempt)
+
+    wrap = TrackingLM if wrapped else None
+    journal = tmp_path / "journal.sqlite3"
+    first = _run_journaled_batch(journal, fail_right_counterfactual, [], wrap)
+    assert first[0][0] == {"c": "NEW"}
+    assert first[1][3]["proposal_drop_reason"] == "counterfactual_error"
+
+    live: list = []
+    resumed = _run_journaled_batch(journal, _no_live_call, live, wrap)
+    assert live == []
+    assert [out[:3] for out in resumed] == [out[:3] for out in first]
+    assert [out[3].get("proposal_drop_reason") for out in resumed] == [None, "counterfactual_error"]
+
+
+def test_strategy_lm_wrapper_can_be_copied():
+    import copy
+
+    from gepa.proposer.reflective_mutation.counterfactual import _FailureJournaledLM
+
+    wrapper = _FailureJournaledLM(lambda prompt: "x")
+    assert copy.copy(wrapper)("p") == "x"

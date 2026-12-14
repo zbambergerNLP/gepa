@@ -868,7 +868,8 @@ def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch
 
     A merge rejected on its subsample, or whose full eval fails, is not
     accepted. A merge whose add fails after it entered the pool is accepted,
-    uses up one merge attempt, and its iteration end event says so.
+    uses up one merge attempt and one due merge, and its iteration end event
+    says so.
     """
     from gepa.core.engine import GEPAEngine
     from gepa.proposer.base import CandidateProposal
@@ -881,6 +882,7 @@ def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch
         if merge:
             return None
         merge.update(iteration_id=state.full_program_trace[-1]["iteration_id"], iteration=state.i + 1, proposer=self)
+        merge["merges_due_before"] = self.merges_due
         # A real merge spends calls on its subsample eval. Without them the
         # engine sees no progress and stops on the failed full eval.
         state.increment_evals(2)
@@ -914,6 +916,12 @@ def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch
         monkeypatch.setattr(GEPAEngine, "_evaluate_programs_on_valset", failing_eval)
     run_dir = tmp_path / outcome
     log = _EventLog()
+
+    class _MergesDueAtEnd:
+        def on_iteration_end(self, event):
+            if merge and event["iteration"] == merge["iteration"]:
+                merge["merges_due_after"] = merge["proposer"].merges_due
+
     gepa.optimize(
         seed_candidate={"system_prompt": "LEVEL=0"},
         trainset=TRAIN,
@@ -922,7 +930,7 @@ def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch
         reflection_lm=SyntheticReflectionLM(),
         max_metric_calls=200,
         use_merge=True,
-        callbacks=[log],
+        callbacks=[log, _MergesDueAtEnd()],
         run_dir=str(run_dir),
         write_agent_state=True,
         seed=0,
@@ -935,6 +943,7 @@ def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch
     ends = {e["iteration"]: e["proposal_accepted"] for e in log.by["on_iteration_end"]}
     assert ends[merge["iteration"]] is pooled
     assert merge["proposer"].total_merges_tested == int(pooled)
+    assert merge["merges_due_after"] == merge["merges_due_before"] - int(pooled)
     if pooled:
         assert meta["accepted"] is True
         assert meta["candidate_idx"] is not None

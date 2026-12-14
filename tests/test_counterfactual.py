@@ -228,26 +228,27 @@ def test_multimodal_prompt_gets_direction_without_changing_counterfactual_prompt
 
 
 def test_retry_state_restore_replays_the_same_choice():
-    class FlakySelectorLM(DispatchLM):
-        def __init__(self):
-            super().__init__()
-            self.failed = False
+    reflector = CounterfactualReflectionLM(DispatchLM(), rng=random.Random(3))
+    state = reflector.get_batch_retry_state()
+    first = reflector.reflect(*_job())[0]
+    reflector.set_batch_retry_state(state)
+    again = reflector.reflect(*_job())[0]
 
+    assert again.metadata["counterfactual_selector"] == first.metadata["counterfactual_selector"]
+
+
+def test_selector_error_drops_the_job_instead_of_raising():
+    class BrokenSelectorLM(DispatchLM):
         def __call__(self, prompt):
-            if "## Counterfactual reflections" in prompt and not self.failed:
-                self.failed = True
+            if "## Counterfactual reflections" in prompt:
                 raise RuntimeError("selector transport failed")
             return super().__call__(prompt)
 
-    clean = CounterfactualReflectionLM(DispatchLM(), rng=random.Random(3)).reflect(*_job())[0]
-    reflector = CounterfactualReflectionLM(FlakySelectorLM(), rng=random.Random(3))
-    state = reflector.get_batch_retry_state()
-    with pytest.raises(RuntimeError):
-        reflector.reflect(*_job())
-    reflector.set_batch_retry_state(state)
-    retried = reflector.reflect(*_job())[0]
+    proposal, _ = CounterfactualReflectionLM(BrokenSelectorLM(), rng=random.Random(0)).reflect(*_job())
 
-    assert retried.metadata["counterfactual_choice"] == clean.metadata["counterfactual_choice"]
+    assert proposal.new_texts == {}
+    assert proposal.metadata["counterfactual_selector_error"] == "selector transport failed"
+    assert proposal.metadata["proposal_drop_reason"] == "counterfactual_selector_error"
 
 
 def test_bind_hooks_fill_only_missing_settings():
@@ -279,3 +280,117 @@ def test_policy_contract_hashes_prompt_text():
         assert counterfactual_policy_contract()["prompts_sha256"] != before
     finally:
         counterfactual.EDIT_DIRECTION_SUFFIX = original
+
+
+def test_selector_failure_in_journaled_batch_drops_only_that_job(tmp_path):
+    """A selector error must not make the caller retry per task against the journal."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from gepa.lm import LM
+    from gepa.response_journal import response_journal_scope
+    from tests.test_reflection_lm import _make_proposer, _reflective_dataset
+
+    cf = (
+        "<trace><decisive_step>s</decisive_step>"
+        "<alternative><action>a</action><reflection>r1</reflection></alternative>"
+        "<alternative><action>b</action><reflection>r2</reflection></alternative></trace>"
+    )
+    sel = (
+        "<candidate><action>t1.a1</action><probability>0.7</probability></candidate>"
+        "<candidate><action>t1.a2</action><probability>0.3</probability></candidate>"
+    )
+
+    def resp(content):
+        message = SimpleNamespace(content=content, reasoning_content="", tool_calls=[])
+        choice = SimpleNamespace(message=message, finish_reason="stop")
+        return SimpleNamespace(choices=[choice], model="m", system_fingerprint="fp", usage=None)
+
+    def run(fail_second_selector):
+        selector_calls = {"n": 0}
+
+        def completion(**kwargs):
+            text = str(kwargs.get("messages"))
+            if "## Direction for this edit" in text:
+                return resp("```\nNEW\n```")
+            if "## Counterfactual reflections" in text:
+                selector_calls["n"] += 1
+                return resp(None if fail_second_selector and selector_calls["n"] == 2 else sel)
+            if "counterfactual analysis of the failures" in text:
+                return resp(cf)
+            return resp("```\nNEW\n```")
+
+        def batch_completion(**kwargs):
+            return [completion(messages=messages) for messages in kwargs["messages"]]
+
+        journal = tmp_path / f"journal-{fail_second_selector}.sqlite3"
+        lm = LM("test/reflection", response_journal_path=str(journal), response_journal_namespace="opt")
+        proposer = _make_proposer(reflection_strategy=CounterfactualReflectionLM(lm, rng=random.Random(0)))
+        jobs = [
+            ({"c": "left"}, _reflective_dataset(["c"]), ["c"]),
+            ({"c": "right"}, _reflective_dataset(["c"]), ["c"]),
+        ]
+        with (
+            patch("litellm.completion", side_effect=completion),
+            patch("litellm.batch_completion", side_effect=batch_completion),
+            patch("litellm.completion_cost", return_value=0.0),
+            response_journal_scope("optimizer-iteration-1"),
+        ):
+            return proposer._propose_texts_batch_safe(jobs)
+
+    first, second = run(fail_second_selector=True)
+    assert first[0] == {"c": "NEW"}
+    assert second[0] == {}
+    assert second[3]["proposal_drop_reason"] == "counterfactual_selector_error"
+    assert "counterfactual_selector_error" in second[3]
+    assert all(out[0] == {"c": "NEW"} for out in run(fail_second_selector=False))
+
+
+def test_selector_record_keeps_raw_output_and_edit_failure_sets_drop_reason():
+    lm = DispatchLM()
+    proposal, _ = CounterfactualReflectionLM(lm, rng=random.Random(0)).reflect(*_job())
+    assert proposal.metadata["counterfactual_selector"]["raw_outputs"] == [SELECTOR_OUTPUT]
+
+    class EditFailsForJob2(BatchDispatchLM):
+        def __call__(self, prompt):
+            text = prompt if isinstance(prompt, str) else json.dumps(prompt)
+            if "FAILJOB2" in text and "## Direction for this edit" in text:
+                raise RuntimeError("edit transport failed")
+            return DispatchLM.__call__(self, prompt)
+
+        def batch_complete(self, prompts):
+            if any("## Direction for this edit" in p for p in prompts):
+                raise RuntimeError("batch failed")
+            return [self(p) for p in prompts]
+
+    reflector = CounterfactualReflectionLM(EditFailsForJob2(), rng=random.Random(0))
+    (kept, _), (dropped, _) = reflector.reflect_many(_two_jobs())
+    assert kept.new_texts == {"sys": "NEW INSTRUCTION"}
+    assert dropped.new_texts == {}
+    assert dropped.metadata["proposal_drop_reason"] == "edit_error"
+
+
+def test_dropped_counterfactual_proposal_still_reaches_callbacks():
+    from unittest.mock import MagicMock
+
+    from tests.test_reflection_lm import _make_propose_harness, _make_state
+
+    class BrokenSelectorLM(DispatchLM):
+        def __call__(self, prompt):
+            if "## Counterfactual reflections" in prompt:
+                raise RuntimeError("selector transport failed")
+            return super().__call__(prompt)
+
+    events = []
+    recorder = MagicMock()
+    recorder.on_proposal_end.side_effect = events.append
+    reflector = CounterfactualReflectionLM(BrokenSelectorLM(), rng=random.Random(0))
+    proposer, _adapter = _make_propose_harness(reflector)
+    proposer.callbacks = [recorder]
+    state = _make_state()
+
+    assert proposer.propose(state) == []
+    assert len(events) == 1
+    assert events[0]["metadata"]["proposal_drop_reason"] == "counterfactual_selector_error"
+    assert events[0]["metadata"]["counterfactual_pool"]
+    assert list(state.revision_history_by_candidate[0]) == []

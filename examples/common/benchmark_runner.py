@@ -641,9 +641,8 @@ def _run_condition_locked(
                 manifestor_temperature=proposer_kwargs.get("temperature"),
             )
         if condition == "counterfactual":
-            strategy = CounterfactualReflectionLM(
-                LM(models.proposer_model, **proposer_kwargs), rng=random.Random(args.seed)
-            )
+            # The front door binds the run RNG, as for the stateless action arm.
+            strategy = CounterfactualReflectionLM(LM(models.proposer_model, **proposer_kwargs))
         if settings["stateless_action_selection"]:
             kinds = set(component_kinds.values())
             if len(kinds) != 1:

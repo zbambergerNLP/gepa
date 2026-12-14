@@ -27,18 +27,23 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from gepa.lm import LMProviderError, ProviderIdentityMismatchError
 from gepa.proposer.reflective_mutation.base import LanguageModel
 from gepa.proposer.reflective_mutation.reflection_lm import (
     ReflectionJob,
     ReflectionProposal,
     StatelessReflectionLM,
 )
+from gepa.response_journal import ResponseJournalError
 from gepa.strategies.action_space import DEFAULT_VERBALIZED_ACTION_K, VerbalizedActionSelector
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.text_limits import TextLimitError, TextLimits
 
 COUNTERFACTUAL_POLICY_VERSION = 2
 DEFAULT_COUNTERFACTUAL_ALTERNATIVES = 3
+
+# Errors that must stop the run; any other selector error only drops its own job.
+_FATAL_SELECTOR_ERRORS = (LMProviderError, ProviderIdentityMismatchError, ResponseJournalError, TextLimitError)
 
 COUNTERFACTUAL_PROMPT_TEMPLATE = """I provided an assistant with the following instructions to perform a task for me:
 ```
@@ -244,7 +249,8 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             :class:`StatelessReflectionLM`.
         logger: Optional run logger.
         rng: Seeded sampling RNG; rebound to the run RNG through ``bind_rng``.
-        text_limits: Optional prompt and document limits.
+        text_limits: Optional prompt and document limits. When ``optimize`` also
+            gets ``text_limits``, pass the same value here; a mismatch raises.
 
     Raises:
         ValueError: ``n_alternatives`` or ``k`` is below one.
@@ -306,7 +312,7 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             ideas, self.lm, k=k_effective, tau=self.tau, rng=self.rng, text_limits=self.text_limits
         )
         chosen = selector.select(1, self.rng, candidate=current_text, feedback_summary=feedback)[0]
-        return chosen, {**selector.history[-1], "k": k_effective}
+        return chosen, {**selector.history[-1], "k": k_effective, "raw_outputs": list(selector.raw_outputs)}
 
     def reflect_many(self, jobs: list[ReflectionJob]) -> list[tuple[ReflectionProposal, StatelessReflectionLM]]:
         """Run the counterfactual, selection, and edit passes for every job.
@@ -353,6 +359,7 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             if cf_output is None:
                 # A failed call drops the proposal, as the vanilla path does, instead of a silent vanilla edit.
                 metadata["counterfactual_error"] = True
+                metadata["proposal_drop_reason"] = "counterfactual_error"
                 self._log(f"Counterfactual pass failed for component '{name}'; skipping this proposal.")
                 continue
             metadata["counterfactual_raw_output"] = cf_output
@@ -361,7 +368,17 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             prompt, messages = self._render(candidate[name], dataset[name], self._resolve_template(name))
             if ideas:
                 feedback = self._summarize_feedback({name: dataset[name]}, self.text_limits.stateless_feedback_chars)
-                idea, selector_record = self._select_idea(ideas, candidate[name], feedback)
+                try:
+                    idea, selector_record = self._select_idea(ideas, candidate[name], feedback)
+                except _FATAL_SELECTOR_ERRORS:
+                    raise
+                except Exception as exc:
+                    # Raising here would make the caller retry per task after earlier batch calls
+                    # were journaled, so the replay order would no longer match. Drop this job only.
+                    metadata["counterfactual_selector_error"] = str(exc)
+                    metadata["proposal_drop_reason"] = "counterfactual_selector_error"
+                    self._log(f"Counterfactual selection failed for component '{name}' ({exc}); skipping.")
+                    continue
                 metadata["counterfactual_choice"] = idea.menu_id
                 metadata["counterfactual_selector"] = selector_record
                 suffix = EDIT_DIRECTION_SUFFIX.format(
@@ -377,6 +394,7 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
         edit_outputs = self._batch_complete([r[0] for r in edit_rendered], [r[1] for r in edit_rendered])
         for job_idx, (prompt, _messages), raw_output in zip(edit_jobs, edit_rendered, edit_outputs, strict=True):
             if raw_output is None:
+                proposals[job_idx].metadata["proposal_drop_reason"] = "edit_error"
                 continue
             candidate, _dataset, (name,) = jobs[job_idx]
             new_text = InstructionProposalSignature.output_extractor(raw_output.strip())["new_instruction"]

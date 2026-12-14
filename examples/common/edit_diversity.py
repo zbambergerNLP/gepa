@@ -103,15 +103,17 @@ def read_run(run_dir: str | Path) -> tuple[dict[str, dict], dict[str, dict[str, 
 def build_edits(metas: dict[str, dict], texts: dict[str, dict[str, str]]) -> tuple[list[Edit], dict[str, int]]:
     """Turn every single-parent proposal into an :class:`Edit`, in run order.
 
-    Merges (several parents), empty proposals and proposals equal to their
-    parent are not edits; each kind is counted. The seed and iterations with
+    Merges (several parents), empty proposals, proposals equal to their
+    parent and proposals whose parent text is missing are not edits; each
+    kind is counted. The seed and iterations with
     no proposal are left out without a count. Order is ``(trace_i, iteration_id)``.
 
     Returns:
-        The edits and the skip counts (``merge``, ``empty``, ``noop``).
+        The edits and the skip counts (``merge``, ``empty``, ``noop``, and
+        ``no_parent`` for a parent whose text is missing).
     """
     edits = []
-    skipped = {"merge": 0, "empty": 0, "noop": 0}
+    skipped = {"merge": 0, "empty": 0, "noop": 0, "no_parent": 0}
     for iteration_id, meta in metas.items():
         parents = meta.get("parent_iteration_ids") or []
         if iteration_id not in texts or meta.get("is_seed"):
@@ -119,7 +121,10 @@ def build_edits(metas: dict[str, dict], texts: dict[str, dict[str, str]]) -> tup
         if len(parents) != 1:
             skipped["merge"] += 1
             continue
-        child, parent = texts[iteration_id], texts.get(parents[0], {})
+        if parents[0] not in texts:
+            skipped["no_parent"] += 1
+            continue
+        child, parent = texts[iteration_id], texts[parents[0]]
         if not any(text.strip() for text in child.values()):
             skipped["empty"] += 1
             continue

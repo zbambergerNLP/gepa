@@ -48,7 +48,7 @@ def test_build_edits_orders_diffs_and_counts_skips(run_dir):
     edits, skipped = ed.build_edits(*ed.read_run(run_dir))
 
     assert [e.iteration_id for e in edits] == ["a", "b", "c", "revert"]
-    assert skipped == {"merge": 1, "empty": 1, "noop": 0}
+    assert skipped == {"merge": 1, "empty": 1, "noop": 0, "no_parent": 0}
     a = edits[0]
     assert a.accepted is True and a.parent_iteration_id == "seed"
     assert a.diff.startswith("--- tool_prompt (parent)\n+++ tool_prompt (child)\n")
@@ -66,7 +66,19 @@ def test_build_edits_skips_child_equal_to_parent(tmp_path):
     edits, skipped = ed.build_edits(*ed.read_run(run))
 
     assert edits == []
-    assert skipped == {"merge": 0, "empty": 0, "noop": 1}
+    assert skipped == {"merge": 0, "empty": 0, "noop": 1, "no_parent": 0}
+
+
+def test_build_edits_skips_edit_whose_parent_text_is_missing(tmp_path):
+    run = tmp_path / "run"
+    _write_iteration(run, "seed", {"is_seed": True, "trace_i": -1, "parent_iteration_ids": []}, None)
+    _write_iteration(run, "a", {"trace_i": 1, "accepted": False, "parent_iteration_ids": ["seed"]}, {"p": "new\n"})
+    _write_iteration(run, "b", {"trace_i": 2, "accepted": False, "parent_iteration_ids": ["gone"]}, {"p": "new\n"})
+
+    edits, skipped = ed.build_edits(*ed.read_run(run))
+
+    assert edits == []
+    assert skipped == {"merge": 0, "empty": 0, "noop": 0, "no_parent": 2}
 
 
 def _edits(n: int) -> list[ed.Edit]:
@@ -173,7 +185,7 @@ def test_main_report_only_writes_summary(run_dir, tmp_path, capsys):
     summary = ed.main([str(scores_path), f"x={run_dir}", "--report-only"])
 
     assert summary["x"]["edits"] == 4
-    assert summary["x"]["skipped"] == {"merge": 1, "empty": 1, "noop": 0}
+    assert summary["x"]["skipped"] == {"merge": 1, "empty": 1, "noop": 0, "no_parent": 0}
     assert summary["x"]["missing_pairs"] == 5  # 6 in-window pairs, 1 scored
     assert json.loads((tmp_path / "scores.summary.json").read_text()) == summary
     assert "x {" in capsys.readouterr().out

@@ -840,17 +840,20 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
         if self.write_agent_state and proposals:
             _record_proposal_evals(trace_entry, proposals[0])
             trace_entry["proposed_candidate"] = proposals[0].candidate
+            trace_entry["proposed_parent_program_ids"] = list(proposals[0].parent_program_ids)
 
         # Every proposal of a multi-proposal batch is recorded with its batch
         # position, so the agent-state writer archives each one, not only
         # ``proposals[0]``. The ones that enter the pool get ``candidate_idx``
-        # below; the writer skips those (they have their own dirs).
+        # below; the writer skips those (they have their own dirs). The text of
+        # ``proposals[0]`` is already in ``proposed_candidate``, so it is not
+        # stored twice.
         batch_records: dict[int, dict[str, Any]] = {}
         if self.write_agent_state and len(proposals) > 1:
             trace_entry["batch_proposals"] = [
                 {
                     "batch_index": index,
-                    "candidate": proposal.candidate,
+                    "candidate": proposal.candidate if index else None,
                     "parent_program_ids": list(proposal.parent_program_ids),
                     "subsample_ids": try_json_serialize(proposal.subsample_indices),
                     "subsample_scores_before": proposal.subsample_scores_before,
@@ -948,6 +951,10 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
             )
             if id(proposal) in batch_records:
                 batch_records[id(proposal)]["candidate_idx"] = new_idx
+            if self.write_agent_state:
+                # Set per candidate, so a later failure in this loop still
+                # leaves the candidates already in the pool marked as accepted.
+                trace_entry["proposal_accepted"] = True
             self._log_proposal_lm_calls(iteration, proposal, candidate_idx=new_idx)
             notify_callbacks(
                 self.callbacks,

@@ -434,7 +434,6 @@ def test_write_agent_state_archives_every_rejected_sibling(tmp_path, selection):
             assert meta["subsample_ids"]
 
 
-
 @pytest.mark.parametrize("first_selected", [True, False], ids=["proposals0-selected", "other-selected"])
 def test_write_agent_state_archives_batch_when_full_eval_fails(tmp_path, monkeypatch, first_selected):
     """A full-valset eval that raises after selection must not lose a proposal.
@@ -496,3 +495,149 @@ def test_write_agent_state_archives_batch_when_full_eval_fails(tmp_path, monkeyp
     expected.update({f"{iteration_id}-r{k}": prompt for k, prompt in enumerate(prompts) if k > 0})
     assert {key: prompt for key, (prompt, _) in archived.items()} == expected
     assert not any(accepted for _, accepted in archived.values())
+
+
+class _RoundRobinSelector:
+    """Gives the tasks of one batch different parents (newest first, rotating)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def select_candidate_idx(self, state):
+        self.calls += 1
+        return (len(state.program_candidates) - 1 - self.calls) % len(state.program_candidates)
+
+
+@pytest.mark.parametrize(
+    "sampling",
+    [lambda: IndependentSampling(n=3), lambda: PxNSampling(p=2, n=2)],
+    ids=["independent", "pxn"],
+)
+def test_write_agent_state_records_each_proposals_own_parent(tmp_path, sampling):
+    """Proposals of one batch can come from different parents.
+
+    Each dir must name its own proposal's parent, not the parent of the
+    batch's first task.
+    """
+    run_dir = tmp_path / "multi-parent"
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=600,
+        sampling_strategy=sampling(),
+        candidate_selection_strategy=_RoundRobinSelector(),
+        selection_strategy=AllImprovements(),
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+    )
+    state = GEPAState.load(str(run_dir))
+    cand_to_iter = state._candidate_idx_to_iteration_id()
+
+    def iteration_ids(parents):
+        return [cand_to_iter[p] for p in parents if p is not None]
+
+    expected: dict[str, list[str]] = {}
+    multi_parent_batches = 0
+    for entry in state.full_program_trace:
+        records = entry.get("batch_proposals") or []
+        if len({tuple(r["parent_program_ids"]) for r in records}) > 1:
+            multi_parent_batches += 1
+        for record in records:
+            if record["batch_index"] and record["candidate_idx"] is None:
+                expected[f"{entry['iteration_id']}-r{record['batch_index']}"] = iteration_ids(
+                    record["parent_program_ids"]
+                )
+        if not entry.get("proposal_accepted") and "proposed_parent_program_ids" in entry:
+            expected[entry["iteration_id"]] = iteration_ids(entry["proposed_parent_program_ids"])
+    for candidate_idx, parents in enumerate(state.parent_program_for_candidate):
+        if candidate_idx:
+            expected[cand_to_iter[candidate_idx]] = iteration_ids(parents)
+    assert multi_parent_batches > 0, "no batch had proposals from different parents"
+
+    for iteration_id, parents in expected.items():
+        meta = json.loads((run_dir / "iterations" / iteration_id / "meta.json").read_text())
+        assert meta["parent_iteration_ids"] == parents, iteration_id
+
+
+def test_batch_proposals_not_recorded_without_write_agent_state(tmp_path):
+    result = gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=200,
+        sampling_strategy=SameParentSampling(n=4),
+        selection_strategy=AllImprovements(),
+        run_dir=str(tmp_path / "no-agent-state"),
+        seed=0,
+        display_progress_bar=False,
+    )
+    state = GEPAState.load(str(tmp_path / "no-agent-state"))
+    assert result.num_candidates > 1
+    assert not any("batch_proposals" in entry for entry in state.full_program_trace)
+
+
+class _ReversedAllImprovements(AllImprovements):
+    """Puts ``proposals[0]`` last, so the first candidate added is another one."""
+
+    def select(self, proposals, state, criterion):
+        return list(reversed(super().select(proposals, state, criterion)))
+
+
+def test_write_agent_state_keeps_pool_text_when_a_later_add_fails(tmp_path, monkeypatch):
+    """The first selected candidate enters the pool, then the second add raises.
+
+    The pool candidate's iteration dir must hold that candidate's own text.
+    """
+    from gepa.core.engine import GEPAEngine
+
+    real_add = GEPAEngine._add_evaluated_program
+    calls = {"n": 0, "failed": False}
+
+    def failing_add(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2 and not calls["failed"]:
+            calls["failed"] = True
+            raise RuntimeError("second add failed")
+        return real_add(self, *args, **kwargs)
+
+    real_batch = GEPAEngine._run_reflective_batch
+
+    def counting_batch(self, proposals, state):
+        calls["n"] = 0
+        return real_batch(self, proposals, state)
+
+    monkeypatch.setattr(GEPAEngine, "_add_evaluated_program", failing_add)
+    monkeypatch.setattr(GEPAEngine, "_run_reflective_batch", counting_batch)
+    run_dir = tmp_path / "partial-add"
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=400,
+        sampling_strategy=SameParentSampling(n=4),
+        selection_strategy=_ReversedAllImprovements(),
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+        raise_on_exception=False,
+    )
+    assert calls["failed"]
+
+    state = GEPAState.load(str(run_dir))
+    for candidate_idx, iteration_id in state._candidate_idx_to_iteration_id().items():
+        meta_dir = run_dir / "iterations" / iteration_id
+        text = (meta_dir / "components" / "system_prompt.txt").read_text()
+        assert text == state.program_candidates[candidate_idx]["system_prompt"], iteration_id
+        if candidate_idx:
+            meta = json.loads((meta_dir / "meta.json").read_text())
+            assert meta["accepted"] is True and meta["candidate_idx"] == candidate_idx

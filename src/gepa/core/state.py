@@ -645,12 +645,13 @@ class GEPAState(Generic[RolloutOutput, DataId]):
             else:
                 targets = [(entry_iter_id, None)]
 
-            parent_candidate_idx = entry.get("selected_program_candidate")
-            parent_iter_ids = (
-                [cand_to_iter[parent_candidate_idx]]
-                if parent_candidate_idx is not None and parent_candidate_idx in cand_to_iter
-                else []
-            )
+            # The parents of the proposal a rejected entry archives. Entries
+            # written before ``proposed_parent_program_ids`` existed fall back to
+            # the parent of the batch's first task.
+            proposed_parents = entry.get("proposed_parent_program_ids")
+            if proposed_parents is None:
+                selected_parent = entry.get("selected_program_candidate")
+                proposed_parents = [selected_parent] if selected_parent is not None else []
 
             for iter_id, candidate_idx in targets:
                 base = f"iterations/{iter_id}"
@@ -666,11 +667,17 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                 elif "proposed_candidate" in entry and isinstance(entry["proposed_candidate"], dict):
                     components = entry["proposed_candidate"]
 
+                # Each candidate's own parents: the proposals of one batch can
+                # come from different parents (independent or PxN sampling).
+                if candidate_idx is not None and candidate_idx < len(self.parent_program_for_candidate):
+                    parents = self.parent_program_for_candidate[candidate_idx]
+                else:
+                    parents = proposed_parents
                 meta: dict[str, Any] = {
                     "iteration_id": iter_id,
                     "trace_i": trace_i,
                     "accepted": bool(accepted) if accepted is not None else None,
-                    "parent_iteration_ids": parent_iter_ids,
+                    "parent_iteration_ids": [cand_to_iter[p] for p in parents if p in cand_to_iter],
                     "candidate_idx": candidate_idx,
                     "subsample_ids": entry.get("subsample_ids"),
                     "subsample_scores_before": entry.get("subsample_scores"),
@@ -728,7 +735,7 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                         "subsample_scores_before": record.get("subsample_scores_before"),
                         "subsample_scores_after": record.get("subsample_scores_after"),
                     },
-                    record.get("candidate"),
+                    record.get("candidate") if batch_index else entry.get("proposed_candidate"),
                     None,
                 )
 

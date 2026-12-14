@@ -590,32 +590,52 @@ class _ReversedAllImprovements(AllImprovements):
         return list(reversed(super().select(proposals, state, criterion)))
 
 
-def test_write_agent_state_keeps_pool_text_when_a_later_add_fails(tmp_path, monkeypatch):
-    """The first selected candidate enters the pool, then the second add raises.
+@pytest.mark.parametrize("site", ["second-add", "inside-first-add"])
+def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypatch, site):
+    """An add of a selected candidate raises partway through a batch.
 
-    The pool candidate's iteration dir must hold that candidate's own text.
+    ``second-add``: the first candidate enters the pool, then the next add
+    raises. ``inside-first-add``: the first add raises after the candidate
+    entered the pool (here, while writing its agent files). In both cases each
+    pool candidate's iteration dir must hold its own text and no ``-r`` dir
+    may repeat a pool candidate as rejected.
     """
     from gepa.core.engine import GEPAEngine
 
-    real_add = GEPAEngine._add_evaluated_program
     calls = {"n": 0, "failed": False}
+    if site == "second-add":
+        real_add = GEPAEngine._add_evaluated_program
 
-    def failing_add(self, *args, **kwargs):
-        calls["n"] += 1
-        if calls["n"] == 2 and not calls["failed"]:
-            calls["failed"] = True
-            raise RuntimeError("second add failed")
-        return real_add(self, *args, **kwargs)
+        def failing_add(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2 and not calls["failed"]:
+                calls["failed"] = True
+                raise RuntimeError("second add failed")
+            return real_add(self, *args, **kwargs)
+
+        monkeypatch.setattr(GEPAEngine, "_add_evaluated_program", failing_add)
+    else:
+        real_write = GEPAEngine._write_agent_iteration_files
+
+        def failing_write(self, *args, **kwargs):
+            if calls["n"] and not calls["failed"]:
+                calls["failed"] = True
+                raise OSError("disk full")
+            return real_write(self, *args, **kwargs)
+
+        monkeypatch.setattr(GEPAEngine, "_write_agent_iteration_files", failing_write)
 
     real_batch = GEPAEngine._run_reflective_batch
 
     def counting_batch(self, proposals, state):
-        calls["n"] = 0
-        return real_batch(self, proposals, state)
+        calls["n"] = 0 if site == "second-add" else len(proposals) > 1
+        try:
+            return real_batch(self, proposals, state)
+        finally:
+            calls["n"] = 0
 
-    monkeypatch.setattr(GEPAEngine, "_add_evaluated_program", failing_add)
     monkeypatch.setattr(GEPAEngine, "_run_reflective_batch", counting_batch)
-    run_dir = tmp_path / "partial-add"
+    run_dir = tmp_path / site
     gepa.optimize(
         seed_candidate={"system_prompt": "LEVEL=0"},
         trainset=TRAIN,
@@ -641,3 +661,14 @@ def test_write_agent_state_keeps_pool_text_when_a_later_add_fails(tmp_path, monk
         if candidate_idx:
             meta = json.loads((meta_dir / "meta.json").read_text())
             assert meta["accepted"] is True and meta["candidate_idx"] == candidate_idx
+    # A pool candidate must not also appear as a rejected ``-r`` dir of its own batch.
+    cand_to_iter = state._candidate_idx_to_iteration_id()
+    for meta_path in (run_dir / "iterations").glob("*-r*/meta.json"):
+        entry_id = meta_path.parent.name.rsplit("-r", 1)[0]
+        batch_texts = {
+            state.program_candidates[idx]["system_prompt"]
+            for idx, iteration_id in cand_to_iter.items()
+            if iteration_id == entry_id or re.fullmatch(rf"{re.escape(entry_id)}-\d+", iteration_id)
+        }
+        text = (meta_path.parent / "components" / "system_prompt.txt").read_text()
+        assert text not in batch_texts, meta_path.parent.name

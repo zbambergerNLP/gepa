@@ -645,12 +645,21 @@ class GEPAState(Generic[RolloutOutput, DataId]):
             else:
                 targets = [(entry_iter_id, None)]
 
-            parent_candidate_idx = entry.get("selected_program_candidate")
-            parent_iter_ids = (
-                [cand_to_iter[parent_candidate_idx]]
-                if parent_candidate_idx is not None and parent_candidate_idx in cand_to_iter
-                else []
-            )
+            # The parents of the proposal a rejected entry archives. Entries
+            # written before ``proposed_parent_program_ids`` existed fall back to
+            # the parent of the batch's first task.
+            proposed_parents = entry.get("proposed_parent_program_ids")
+            if proposed_parents is None:
+                selected_parent = entry.get("selected_program_candidate")
+                proposed_parents = [selected_parent] if selected_parent is not None else []
+
+            # Each accepted candidate's own batch record, for its own subsample
+            # scores: the entry-level ones belong to ``proposals[0]``.
+            record_by_idx = {
+                record["candidate_idx"]: record
+                for record in entry.get("batch_proposals") or []
+                if record.get("candidate_idx") is not None
+            }
 
             for iter_id, candidate_idx in targets:
                 base = f"iterations/{iter_id}"
@@ -666,16 +675,27 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                 elif "proposed_candidate" in entry and isinstance(entry["proposed_candidate"], dict):
                     components = entry["proposed_candidate"]
 
+                # Each candidate's own parents: the proposals of one batch can
+                # come from different parents (independent or PxN sampling).
+                if candidate_idx is not None and candidate_idx < len(self.parent_program_for_candidate):
+                    parents = self.parent_program_for_candidate[candidate_idx]
+                else:
+                    parents = proposed_parents
                 meta: dict[str, Any] = {
                     "iteration_id": iter_id,
                     "trace_i": trace_i,
                     "accepted": bool(accepted) if accepted is not None else None,
-                    "parent_iteration_ids": parent_iter_ids,
+                    "parent_iteration_ids": [cand_to_iter[p] for p in parents if p in cand_to_iter],
                     "candidate_idx": candidate_idx,
                     "subsample_ids": entry.get("subsample_ids"),
                     "subsample_scores_before": entry.get("subsample_scores"),
                     "subsample_scores_after": entry.get("new_subsample_scores"),
                 }
+                own_record = record_by_idx.get(candidate_idx)
+                if own_record is not None:
+                    meta["subsample_ids"] = own_record.get("subsample_ids")
+                    meta["subsample_scores_before"] = own_record.get("subsample_scores_before")
+                    meta["subsample_scores_after"] = own_record.get("subsample_scores_after")
                 val_subscores: dict[DataId, float] | None = None
                 if candidate_idx is not None and candidate_idx < len(self.prog_candidate_val_subscores):
                     avg_score, coverage = self.get_program_average_val_subset(candidate_idx)
@@ -700,6 +720,37 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                         f"{base}/revision_history.json",
                         self.revision_history_by_candidate[candidate_idx],
                     )
+
+            # Every other proposal of a multi-proposal batch: one dir each, at
+            # ``<entry id>-r<batch index>``. Skipped: proposals already archived
+            # above as accepted candidates, and ``proposals[0]`` when nothing was
+            # accepted, because it IS ``proposed_candidate``, already archived at
+            # the entry's own anchor. A proposal that entered the pool in an
+            # iteration that then failed keeps its ``candidate_idx`` here.
+            for record in entry.get("batch_proposals") or []:
+                batch_index = record["batch_index"]
+                record_idx = record.get("candidate_idx")
+                if record_idx in candidate_indices or (batch_index == 0 and not candidate_indices):
+                    continue
+                base = f"iterations/{entry_iter_id}-r{batch_index}"
+                if os.path.exists(os.path.join(run_dir, base, "meta.json")):
+                    continue
+                record_parents = record.get("parent_program_ids") or []
+                write(
+                    base,
+                    {
+                        "iteration_id": f"{entry_iter_id}-r{batch_index}",
+                        "trace_i": trace_i,
+                        "accepted": record_idx is not None,
+                        "parent_iteration_ids": [cand_to_iter[p] for p in record_parents if p in cand_to_iter],
+                        "candidate_idx": record_idx,
+                        "subsample_ids": record.get("subsample_ids"),
+                        "subsample_scores_before": record.get("subsample_scores_before"),
+                        "subsample_scores_after": record.get("subsample_scores_after"),
+                    },
+                    record.get("candidate") if batch_index else entry.get("proposed_candidate"),
+                    None,
+                )
 
     def _save_components_dir(self, run_dir: str, base: str, components: dict[str, str]) -> None:
         """Write ``<base>/components/<stem>.txt`` plus ``_index.json``."""

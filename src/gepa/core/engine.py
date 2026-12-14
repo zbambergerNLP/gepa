@@ -799,6 +799,16 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
             ),
         )
 
+    @staticmethod
+    def _mark_batch_candidate_accepted(trace_entry, batch_records, proposal, new_idx: int) -> None:
+        """Record that ``proposal`` entered the pool as ``new_idx``."""
+        if id(proposal) in batch_records:
+            batch_records[id(proposal)]["candidate_idx"] = new_idx
+        trace_entry["proposal_accepted"] = True
+        indices = trace_entry.setdefault("new_program_indices", [])
+        if new_idx not in indices:
+            indices.append(new_idx)
+
     def _run_reflective_batch(
         self,
         proposals: list[CandidateProposal],
@@ -840,6 +850,29 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
         if self.write_agent_state and proposals:
             _record_proposal_evals(trace_entry, proposals[0])
             trace_entry["proposed_candidate"] = proposals[0].candidate
+            trace_entry["proposed_parent_program_ids"] = list(proposals[0].parent_program_ids)
+
+        # Every proposal of a multi-proposal batch is recorded with its batch
+        # position, so the agent-state writer archives each one, not only
+        # ``proposals[0]``. The ones that enter the pool get ``candidate_idx``
+        # below; the writer skips those (they have their own dirs). The text of
+        # ``proposals[0]`` is already in ``proposed_candidate``, so it is not
+        # stored twice.
+        batch_records: dict[int, dict[str, Any]] = {}
+        if self.write_agent_state and len(proposals) > 1:
+            trace_entry["batch_proposals"] = [
+                {
+                    "batch_index": index,
+                    "candidate": proposal.candidate if index else None,
+                    "parent_program_ids": list(proposal.parent_program_ids),
+                    "subsample_ids": try_json_serialize(proposal.subsample_indices),
+                    "subsample_scores_before": proposal.subsample_scores_before,
+                    "subsample_scores_after": proposal.subsample_scores_after,
+                    "candidate_idx": None,
+                }
+                for index, proposal in enumerate(proposals)
+            ]
+            batch_records = {id(p): r for p, r in zip(proposals, trace_entry["batch_proposals"], strict=True)}
 
         # 1) Selection is authoritative; it sees every evaluated proposal and
         #    the acceptance criterion (no engine pre-filter). The criterion is
@@ -917,15 +950,27 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
             # id. ``_save_iteration_dirs`` reads these back from
             # ``iteration_ids_by_candidate_idx`` to emit one dir per candidate.
             candidate_iteration_id = iteration_id if k == 0 else f"{iteration_id}-{k}"
-            new_idx, _ = self._add_evaluated_program(
-                new_program=proposal.candidate,
-                state=state,
-                parent_program_idx=proposal.parent_program_ids,
-                valset_evaluation=valset_evaluation,
-                num_actual_evals=num_actual_evals,
-                iteration_id=candidate_iteration_id,
-                proposal_metadata=proposal.metadata,
-            )
+            pool_size = len(state.program_candidates)
+            try:
+                new_idx, _ = self._add_evaluated_program(
+                    new_program=proposal.candidate,
+                    state=state,
+                    parent_program_idx=proposal.parent_program_ids,
+                    valset_evaluation=valset_evaluation,
+                    num_actual_evals=num_actual_evals,
+                    iteration_id=candidate_iteration_id,
+                    proposal_metadata=proposal.metadata,
+                )
+            except Exception:
+                # The add can fail after the candidate entered the pool. Mark it
+                # accepted anyway, so the writer archives the pool text at its anchor.
+                if self.write_agent_state and len(state.program_candidates) > pool_size:
+                    self._mark_batch_candidate_accepted(trace_entry, batch_records, proposal, pool_size)
+                raise
+            if self.write_agent_state:
+                # Set per candidate, so a later failure in this loop still
+                # leaves the candidates already in the pool marked as accepted.
+                self._mark_batch_candidate_accepted(trace_entry, batch_records, proposal, new_idx)
             self._log_proposal_lm_calls(iteration, proposal, candidate_idx=new_idx)
             notify_callbacks(
                 self.callbacks,

@@ -385,3 +385,299 @@ def test_stateful_acceptance_criterion_judged_once_per_proposal(tmp_path):
         if "not selected" not in e["reason"] and "Duplicate" not in e["reason"]
     ]
     assert all("every-other-call criterion" in e["reason"] for e in crit_rejects)
+
+
+@pytest.mark.parametrize(
+    "selection", [BestImprovement, AllImprovements], ids=["best-mixed-batches", "all-improvements"]
+)
+def test_write_agent_state_archives_every_rejected_sibling(tmp_path, selection):
+    """Every proposal of a multi-proposal batch gets an ``iterations/`` dir.
+
+    Before the fix only ``proposals[0]`` of a batch reached the trace, so the
+    rejected siblings of every batch were lost from ``iterations/``.
+    """
+    run_dir = tmp_path / "siblings"
+    log = _EventLog()
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=400,
+        sampling_strategy=SameParentSampling(n=4),
+        selection_strategy=selection(),
+        callbacks=[log],
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+    )
+    n_accepted = len(log.by["on_candidate_accepted"])
+    n_rejected = len(log.by["on_candidate_rejected"])
+    assert n_rejected > 0
+
+    metas = [json.loads(p.read_text()) for p in (run_dir / "iterations").glob("*/meta.json")]
+    # Iterations that proposed nothing keep their ``accepted: null`` dir; skip them.
+    proposals = [m for m in metas if not m.get("is_seed") and m["accepted"] is not None]
+    assert sum(1 for m in proposals if m["accepted"]) == n_accepted
+    assert sum(1 for m in proposals if m["accepted"] is False) == n_rejected
+
+    known_ids = {m["iteration_id"] for m in metas}
+    for meta in proposals:
+        assert len(meta["parent_iteration_ids"]) == 1
+        assert meta["parent_iteration_ids"][0] in known_ids
+        components = run_dir / "iterations" / meta["iteration_id"] / "components" / "system_prompt.txt"
+        assert components.read_text().startswith("LEVEL=")
+        if meta["accepted"] is False:
+            assert meta["subsample_scores_after"] is not None
+            assert meta["subsample_ids"]
+
+
+@pytest.mark.parametrize("first_selected", [True, False], ids=["proposals0-selected", "other-selected"])
+def test_write_agent_state_archives_batch_when_full_eval_fails(tmp_path, monkeypatch, first_selected):
+    """A full-valset eval that raises after selection must not lose a proposal.
+
+    The batch is not accepted, so ``proposals[0]`` stays at the entry's own dir
+    and every other proposal gets a ``-r<batch index>`` dir, selected or not.
+    """
+    from gepa.core.engine import GEPAEngine
+
+    real_eval = GEPAEngine._evaluate_programs_on_valset
+    real_batch = GEPAEngine._run_reflective_batch
+    batch: dict = {}
+    failed: dict = {}
+
+    def failing_eval(self, candidates, state):
+        prompts = batch.get("prompts") or []
+        if not failed and len(prompts) > 1:
+            selected = [c["system_prompt"] for c in candidates]
+            if (prompts[0] in selected) == first_selected:
+                failed.update(batch)
+                raise RuntimeError("full valset eval failed")
+        return real_eval(self, candidates, state)
+
+    def recording_batch(self, proposals, state):
+        batch["iteration_id"] = state.full_program_trace[-1]["iteration_id"]
+        batch["prompts"] = [p.candidate["system_prompt"] for p in proposals]
+        try:
+            return real_batch(self, proposals, state)
+        finally:
+            batch.clear()
+
+    monkeypatch.setattr(GEPAEngine, "_evaluate_programs_on_valset", failing_eval)
+    monkeypatch.setattr(GEPAEngine, "_run_reflective_batch", recording_batch)
+    run_dir = tmp_path / "failed-eval"
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=400,
+        sampling_strategy=SameParentSampling(n=4),
+        selection_strategy=BestImprovement(),
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+        raise_on_exception=False,
+    )
+    assert failed, "no full valset eval failed after the wanted selection"
+
+    iteration_id, prompts = failed["iteration_id"], failed["prompts"]
+    archived = {}
+    for meta_path in (run_dir / "iterations").glob(f"{iteration_id}*/meta.json"):
+        meta = json.loads(meta_path.read_text())
+        prompt = (meta_path.parent / "components" / "system_prompt.txt").read_text()
+        archived[meta["iteration_id"]] = (prompt, meta["accepted"])
+    expected = {iteration_id: prompts[0]}
+    expected.update({f"{iteration_id}-r{k}": prompt for k, prompt in enumerate(prompts) if k > 0})
+    assert {key: prompt for key, (prompt, _) in archived.items()} == expected
+    assert not any(accepted for _, accepted in archived.values())
+
+
+class _RoundRobinSelector:
+    """Gives the tasks of one batch different parents (newest first, rotating)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def select_candidate_idx(self, state):
+        self.calls += 1
+        return (len(state.program_candidates) - 1 - self.calls) % len(state.program_candidates)
+
+
+@pytest.mark.parametrize(
+    "sampling",
+    [lambda: IndependentSampling(n=3), lambda: PxNSampling(p=2, n=2)],
+    ids=["independent", "pxn"],
+)
+def test_write_agent_state_records_each_proposals_own_parent(tmp_path, sampling):
+    """Proposals of one batch can come from different parents.
+
+    Each dir must name its own proposal's parent, not the parent of the
+    batch's first task.
+    """
+    run_dir = tmp_path / "multi-parent"
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=600,
+        sampling_strategy=sampling(),
+        candidate_selection_strategy=_RoundRobinSelector(),
+        selection_strategy=AllImprovements(),
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+    )
+    state = GEPAState.load(str(run_dir))
+    cand_to_iter = state._candidate_idx_to_iteration_id()
+
+    def iteration_ids(parents):
+        return [cand_to_iter[p] for p in parents if p is not None]
+
+    expected: dict[str, list[str]] = {}
+    multi_parent_batches = 0
+    for entry in state.full_program_trace:
+        records = entry.get("batch_proposals") or []
+        if len({tuple(r["parent_program_ids"]) for r in records}) > 1:
+            multi_parent_batches += 1
+        for record in records:
+            if record["batch_index"] and record["candidate_idx"] is None:
+                expected[f"{entry['iteration_id']}-r{record['batch_index']}"] = iteration_ids(
+                    record["parent_program_ids"]
+                )
+        if not entry.get("proposal_accepted") and "proposed_parent_program_ids" in entry:
+            expected[entry["iteration_id"]] = iteration_ids(entry["proposed_parent_program_ids"])
+    for candidate_idx, parents in enumerate(state.parent_program_for_candidate):
+        if candidate_idx:
+            expected[cand_to_iter[candidate_idx]] = iteration_ids(parents)
+    assert multi_parent_batches > 0, "no batch had proposals from different parents"
+
+    for iteration_id, parents in expected.items():
+        meta = json.loads((run_dir / "iterations" / iteration_id / "meta.json").read_text())
+        assert meta["parent_iteration_ids"] == parents, iteration_id
+
+    # Each accepted dir also holds its own proposal's subsample scores.
+    for entry in state.full_program_trace:
+        for record in entry.get("batch_proposals") or []:
+            if record["candidate_idx"] is not None:
+                meta_path = run_dir / "iterations" / cand_to_iter[record["candidate_idx"]] / "meta.json"
+                meta = json.loads(meta_path.read_text())
+                for key in ("subsample_ids", "subsample_scores_before", "subsample_scores_after"):
+                    assert meta[key] == record[key], (meta_path.parent.name, key)
+
+
+def test_batch_proposals_not_recorded_without_write_agent_state(tmp_path):
+    result = gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=200,
+        sampling_strategy=SameParentSampling(n=4),
+        selection_strategy=AllImprovements(),
+        run_dir=str(tmp_path / "no-agent-state"),
+        seed=0,
+        display_progress_bar=False,
+    )
+    state = GEPAState.load(str(tmp_path / "no-agent-state"))
+    assert result.num_candidates > 1
+    assert not any("batch_proposals" in entry for entry in state.full_program_trace)
+
+
+class _ReversedAllImprovements(AllImprovements):
+    """Puts ``proposals[0]`` last, so the first candidate added is another one."""
+
+    def select(self, proposals, state, criterion):
+        return list(reversed(super().select(proposals, state, criterion)))
+
+
+@pytest.mark.parametrize("site", ["second-add", "inside-first-add"])
+def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypatch, site):
+    """An add of a selected candidate raises partway through a batch.
+
+    ``second-add``: the first candidate enters the pool, then the next add
+    raises. ``inside-first-add``: the first add raises after the candidate
+    entered the pool (here, while writing its agent files). In both cases each
+    pool candidate's iteration dir must hold its own text and no ``-r`` dir
+    may repeat a pool candidate as rejected.
+    """
+    from gepa.core.engine import GEPAEngine
+
+    calls = {"n": 0, "failed": False}
+    if site == "second-add":
+        real_add = GEPAEngine._add_evaluated_program
+
+        def failing_add(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2 and not calls["failed"]:
+                calls["failed"] = True
+                raise RuntimeError("second add failed")
+            return real_add(self, *args, **kwargs)
+
+        monkeypatch.setattr(GEPAEngine, "_add_evaluated_program", failing_add)
+    else:
+        real_write = GEPAEngine._write_agent_iteration_files
+
+        def failing_write(self, *args, **kwargs):
+            if calls["n"] and not calls["failed"]:
+                calls["failed"] = True
+                raise OSError("disk full")
+            return real_write(self, *args, **kwargs)
+
+        monkeypatch.setattr(GEPAEngine, "_write_agent_iteration_files", failing_write)
+
+    real_batch = GEPAEngine._run_reflective_batch
+
+    def counting_batch(self, proposals, state):
+        calls["n"] = 0 if site == "second-add" else len(proposals) > 1
+        try:
+            return real_batch(self, proposals, state)
+        finally:
+            calls["n"] = 0
+
+    monkeypatch.setattr(GEPAEngine, "_run_reflective_batch", counting_batch)
+    run_dir = tmp_path / site
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=400,
+        sampling_strategy=SameParentSampling(n=4),
+        selection_strategy=_ReversedAllImprovements(),
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+        raise_on_exception=False,
+    )
+    assert calls["failed"]
+
+    state = GEPAState.load(str(run_dir))
+    for candidate_idx, iteration_id in state._candidate_idx_to_iteration_id().items():
+        meta_dir = run_dir / "iterations" / iteration_id
+        text = (meta_dir / "components" / "system_prompt.txt").read_text()
+        assert text == state.program_candidates[candidate_idx]["system_prompt"], iteration_id
+        if candidate_idx:
+            meta = json.loads((meta_dir / "meta.json").read_text())
+            assert meta["accepted"] is True and meta["candidate_idx"] == candidate_idx
+    # A pool candidate must not also appear as a rejected ``-r`` dir of its own batch.
+    cand_to_iter = state._candidate_idx_to_iteration_id()
+    for meta_path in (run_dir / "iterations").glob("*-r*/meta.json"):
+        entry_id = meta_path.parent.name.rsplit("-r", 1)[0]
+        batch_texts = {
+            state.program_candidates[idx]["system_prompt"]
+            for idx, iteration_id in cand_to_iter.items()
+            if iteration_id == entry_id or re.fullmatch(rf"{re.escape(entry_id)}-\d+", iteration_id)
+        }
+        text = (meta_path.parent / "components" / "system_prompt.txt").read_text()
+        assert text not in batch_texts, meta_path.parent.name

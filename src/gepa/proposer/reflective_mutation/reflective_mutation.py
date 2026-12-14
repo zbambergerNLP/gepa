@@ -731,7 +731,9 @@ class ReflectiveMutationProposer:
                 # attempted proposal produced no completed edit.
                 dropped = (reflection_metadata or {}).get("length_capped_dropped")
                 attempt_records = (reflection_metadata or {}).get("attempt_records")
-                if dropped or attempt_records or (reflection_metadata or {}).get("generation_exhausted"):
+                # A strategy sets proposal_drop_reason so callbacks still see why its proposal was dropped.
+                drop_reason = (reflection_metadata or {}).get("proposal_drop_reason")
+                if dropped or attempt_records or drop_reason or (reflection_metadata or {}).get("generation_exhausted"):
                     state.record_proposal_attempts(
                         task.parent_idx,
                         reflection_metadata,

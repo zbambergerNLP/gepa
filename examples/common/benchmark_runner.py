@@ -55,6 +55,10 @@ from gepa.core.adapter import EvaluationBatch, ProposalFn
 from gepa.core.callbacks import GEPACallback
 from gepa.lm import LM
 from gepa.lm_constants import PROVIDER_ATTEMPT_LOG, PROVIDER_RETRY_KEY
+from gepa.proposer.reflective_mutation.counterfactual import (
+    CounterfactualReflectionLM,
+    counterfactual_policy_contract,
+)
 from gepa.response_journal import stable_api_base_identity
 from gepa.strategies.action_space import (
     ActionSelector,
@@ -585,6 +589,7 @@ def _run_condition_locked(
                 if settings["stateless_action_selection"]
                 else None
             ),
+            **({"counterfactual_policy": counterfactual_policy_contract()} if condition == "counterfactual" else {}),
         },
     }
     ensure_contract(directory, RUN_CONTRACT_FILENAME, contract)
@@ -635,6 +640,9 @@ def _run_condition_locked(
                 rng=random.Random(args.seed),
                 manifestor_temperature=proposer_kwargs.get("temperature"),
             )
+        if condition == "counterfactual":
+            # The front door binds the run RNG, as for the stateless action arm.
+            strategy = CounterfactualReflectionLM(LM(models.proposer_model, **proposer_kwargs))
         if settings["stateless_action_selection"]:
             kinds = set(component_kinds.values())
             if len(kinds) != 1:
@@ -818,12 +826,13 @@ def run_cli(
             optimizer_runtime={**definition.optimizer_runtime, "hosted_api": api_profile},
         )
     validate_definition(definition)
-    if args.mode in {"optimize", "optimizer-pilot"} and {"random", "action"}.intersection(conditions):
+    if args.mode in {"optimize", "optimizer-pilot"} and {"random", "action", "counterfactual"}.intersection(conditions):
         if args.module_selector == "all" and len(definition.seed_candidate) > 1:
             parser.error(
-                "Stateless random/action conditions require one module per proposal; use --module-selector round_robin"
+                "Stateless random/action/counterfactual conditions require one module per proposal; "
+                "use --module-selector round_robin"
             )
-        if len(set(definition.component_kinds.values())) > 1:
+        if {"random", "action"}.intersection(conditions) and len(set(definition.component_kinds.values())) > 1:
             parser.error("Stateless random/action conditions require one shared component template kind")
     if args.mode in {"optimize", "optimizer-pilot"}:
         try:

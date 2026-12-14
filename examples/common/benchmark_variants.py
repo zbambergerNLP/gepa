@@ -16,11 +16,15 @@ from gepa.strategies.proposal_selection import AllImprovements, BestImprovement,
 
 CONDITIONS = ("vanilla", "random", "action", "react_v2_random", "react_v2")
 FOREST_CONDITIONS = {"react_v2", "react_v2_random"}
+# Selected only by name, so "all" keeps its historical expansion.
+OPT_IN_CONDITIONS = ("counterfactual",)
 
 
 def add_variant_arguments(parser: argparse.ArgumentParser) -> None:
     """Expose existing scientific conditions and built-in search ablations."""
-    parser.add_argument("--condition", choices=(*CONDITIONS, "forest", "both", "all"), default="both")
+    parser.add_argument(
+        "--condition", choices=(*CONDITIONS, *OPT_IN_CONDITIONS, "forest", "both", "all"), default="both"
+    )
     parser.add_argument("--reflection-level", type=int, choices=(0, 1, 2), default=DEFAULT_REFLECTION_LEVEL)
     parser.add_argument("--controller-selection", choices=("verbalized", "uniform_random", "jev"), default="verbalized")
     parser.add_argument("--module-selector", choices=("round_robin", "all", "controller"), default="round_robin")

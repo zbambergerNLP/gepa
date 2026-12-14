@@ -30,6 +30,24 @@ class BenchmarkProposerLM:
                     "scope": "Preserve other instructions.",
                 }
             )
+        if "counterfactual analysis of the failures" in prompt:
+            return (
+                '<response><trace example="1"><decisive_step>Final answer</decisive_step>'
+                "<alternative><action>Answer tersely</action><reflection>Prefer short answers.</reflection></alternative>"
+                "<alternative><action>Check the task</action><reflection>Re-read the task.</reflection></alternative>"
+                "</trace></response>"
+            )
+        if "## Counterfactual reflections" in prompt:
+            options = sorted(set(re.findall(r"\bt\d+\.a\d+\b", prompt)))
+            return (
+                "<response>"
+                + "".join(
+                    f"<candidate><action>{item}</action><reasoning>Fits the feedback.</reasoning>"
+                    f"<probability>{0.6 if index == 0 else 0.4}</probability></candidate>"
+                    for index, item in enumerate(options)
+                )
+                + "</response>"
+            )
         if "Write the next instruction for a language model editor" in prompt:
             return "Add improved guidance supported by the training feedback."
         if "Choose edit actions that address" in prompt:

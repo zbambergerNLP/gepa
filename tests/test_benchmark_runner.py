@@ -1,5 +1,6 @@
 """Exercise shared benchmark execution with a real optimizer and local task adapter."""
 
+import argparse
 import fcntl
 import importlib
 import json
@@ -235,7 +236,9 @@ def test_split_overlap_and_missing_ids_fail_before_evaluation(tmp_path, bad_id):
 
 
 @pytest.mark.parametrize("kind", ["user_prompt", "skill", "code"])
-@pytest.mark.parametrize("name", ["hotpotqa", "terminalbench", "appworld", "taubench", "swebench_live", "decisionbench", "obliqbench"])
+@pytest.mark.parametrize(
+    "name", ["hotpotqa", "terminalbench", "appworld", "taubench", "swebench_live", "decisionbench", "obliqbench"]
+)
 def test_agent_benchmark_definitions_reject_non_system_edits(tmp_path, name, kind):
     """Reject broader optimization scopes before any agent or model work."""
     benchmark = replace(definition(tmp_path), name=name, component_kinds={"system_prompt": kind})
@@ -824,3 +827,23 @@ def test_jev_backend_and_adaptive_components_reach_real_optimizer(
     )
     assert contract["optimizer"]["controller_selection"] == "jev"
     assert contract["optimizer"]["module_selector"] == module_selector
+
+
+def test_counterfactual_condition_runs_opt_in_and_records_its_policy(tmp_path, monkeypatch):
+    """Run the opt-in counterfactual arm end to end and keep it out of the "all" expansion."""
+    benchmark = definition(tmp_path)
+    models = install_proposer(monkeypatch)
+    runner.run_cli(
+        benchmark_name="local",
+        build_benchmark=lambda args, models: benchmark,
+        add_arguments=lambda parser: None,
+        argv=["--run-dir", str(tmp_path / "run"), "--mode", "optimizer-pilot", "--condition", "counterfactual"],
+    )
+    prompts = [json.dumps(call) if not isinstance(call, str) else call for model in models for call in model.calls]
+    assert any("counterfactual analysis of the failures" in prompt for prompt in prompts)
+    assert any("## Counterfactual reflections" in prompt for prompt in prompts)
+    assert any("## Direction for this edit" in prompt for prompt in prompts)
+    directory = tmp_path / "run" / "optimizer-pilot" / "counterfactual"
+    contract_text = "".join(path.read_text() for path in directory.rglob("*.json"))
+    assert '"counterfactual_policy"' in contract_text
+    assert "counterfactual" not in runner.selected_conditions(argparse.Namespace(condition="all"))

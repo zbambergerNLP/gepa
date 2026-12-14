@@ -931,6 +931,12 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
                 trace_entry["proposal_accepted"] = False
             return False
 
+        # Until a candidate enters the pool, the entry is not accepted. This keeps
+        # the entry's own dir at ``accepted: false`` (like its rejected
+        # siblings) when the full eval or the first add raises.
+        if self.write_agent_state:
+            trace_entry["proposal_accepted"] = False
+
         # 3) Full-valset eval of the selected candidates (one batched, read-only call).
         valset_evals = self._evaluate_programs_on_valset([p.candidate for p in selected], state)
 

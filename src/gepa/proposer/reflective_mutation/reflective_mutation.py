@@ -888,6 +888,12 @@ class ReflectiveMutationProposer:
             first_child_idx = valid_children[0][0]
             first_child = children[first_child_idx]
             if first_child is not None:
+                # The legacy keys describe the first proposal. When an earlier
+                # task gave no proposal, its parent and minibatch would not
+                # match these scores, so take them from the same task.
+                first_proposal_task = first_child[0]
+                state.full_program_trace[-1]["selected_program_candidate"] = first_proposal_task.parent_idx
+                state.full_program_trace[-1]["subsample_ids"] = first_proposal_task.minibatch_ids
                 state.full_program_trace[-1]["subsample_scores"] = key_to_eval[task_to_key[first_child_idx]].scores
                 state.full_program_trace[-1]["new_subsample_scores"] = child_evals[0].scores
 

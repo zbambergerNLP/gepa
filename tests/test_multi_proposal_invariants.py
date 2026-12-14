@@ -494,7 +494,8 @@ def test_write_agent_state_archives_batch_when_full_eval_fails(tmp_path, monkeyp
     expected = {iteration_id: prompts[0]}
     expected.update({f"{iteration_id}-r{k}": prompt for k, prompt in enumerate(prompts) if k > 0})
     assert {key: prompt for key, (prompt, _) in archived.items()} == expected
-    assert not any(accepted for _, accepted in archived.values())
+    # ``False``, not ``None``: the entry's own dir matches its rejected siblings.
+    assert {key: accepted for key, (_, accepted) in archived.items()} == dict.fromkeys(expected, False)
 
 
 class _RoundRobinSelector:
@@ -681,3 +682,48 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
         }
         text = (meta_path.parent / "components" / "system_prompt.txt").read_text()
         assert text not in batch_texts, meta_path.parent.name
+
+
+def test_legacy_trace_keys_match_first_proposal_when_task_zero_fails(tmp_path, monkeypatch):
+    """The legacy ``subsample_ids`` and parent describe the same task as the scores.
+
+    Reflection for task 0 fails in every iteration, so the first proposal comes
+    from a later task. Its minibatch differs from task 0's, so taking the ids
+    from task 0 and the scores from the first proposal would not match.
+    """
+    from gepa.proposer.reflective_mutation.reflective_mutation import ReflectiveMutationProposer
+
+    real = ReflectiveMutationProposer._propose_texts_batch_safe
+
+    def drop_first_job(self, jobs, metadatas):
+        results = list(real(self, jobs, metadatas))
+        return [None, *results[1:]] if len(results) > 1 else results
+
+    monkeypatch.setattr(ReflectiveMutationProposer, "_propose_texts_batch_safe", drop_first_job)
+    run_dir = tmp_path / "task-zero-fails"
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=200,
+        sampling_strategy=IndependentSampling(n=3),
+        selection_strategy=BestImprovement(),
+        run_dir=str(run_dir),
+        seed=0,
+        display_progress_bar=False,
+    )
+
+    checked = 0
+    for entry in GEPAState.load(str(run_dir)).full_program_trace:
+        tasks = entry.get("tasks") or []
+        scored = [task for task in tasks if "new_subsample_scores" in task]
+        if len(tasks) < 2 or not scored:
+            continue
+        first = scored[0]
+        assert entry["subsample_ids"] == first["subsample_ids"]
+        assert entry["selected_program_candidate"] == first["parent_idx"]
+        assert entry["subsample_scores"] == first["subsample_scores"]
+        checked += tasks[0]["subsample_ids"] != first["subsample_ids"]
+    assert checked, "no iteration where task 0's minibatch differs from the first proposal's"

@@ -860,3 +860,56 @@ def test_e2e_resume_run(mocked_lms, run_dir):
         run_dir=run_dir,
     )
     assert second_run.total_metric_calls == first_run.total_metric_calls
+
+
+def test_update_state_with_new_program_is_all_or_nothing(run_dir):
+    """A failure part of the way through an add restores the whole state.
+
+    Val id 0 ties the seed (its front set and best outputs grow in place),
+    then val id 1 improves and its best-output write fails. Every list and
+    frontier must equal its value before the add, so the lists stay aligned.
+    """
+    import copy
+
+    seed = {"system_prompt": "seed"}
+    base = ValsetEvaluation(
+        outputs_by_val_id={0: "a", 1: "b"},
+        scores_by_val_id={0: 0.5, 1: 0.5},
+        objective_scores_by_val_id={0: {"acc": 0.5}, 1: {"acc": 0.5}},
+    )
+    state = state_mod.GEPAState(seed, base, track_best_outputs=True, frontier_type="hybrid")
+    names = (
+        *state_mod.GEPAState._CANDIDATE_LISTS,
+        *state_mod.GEPAState._FRONTIER_SCORES,
+        *state_mod.GEPAState._FRONTIER_MEMBERS,
+        "best_outputs_valset",
+    )
+    before = {name: copy.deepcopy(getattr(state, name)) for name in names}
+    # A file where the best-outputs directory must go makes the write fail.
+    (run_dir / "generated_best_outputs_valset").write_text("not a directory")
+
+    child = ValsetEvaluation(
+        outputs_by_val_id={0: "c", 1: "d"},
+        scores_by_val_id={0: 0.5, 1: 0.9},
+        objective_scores_by_val_id={0: {"acc": 0.5}, 1: {"acc": 0.9}},
+    )
+    with pytest.raises(OSError):
+        state.update_state_with_new_program([0], {"system_prompt": "child"}, child, str(run_dir), 7, "it-1")
+
+    assert {name: getattr(state, name) for name in names} == before
+    assert state.program_candidates == [seed]
+
+
+def test_update_state_rejects_missing_objective_scores_before_changes(run_dir):
+    """The objective-scores check runs before the add changes any list."""
+    base = ValsetEvaluation(
+        outputs_by_val_id={0: "a"},
+        scores_by_val_id={0: 0.5},
+        objective_scores_by_val_id={0: {"acc": 0.5}},
+    )
+    state = state_mod.GEPAState({"system_prompt": "seed"}, base, frontier_type="objective")
+    child = ValsetEvaluation(outputs_by_val_id={0: "c"}, scores_by_val_id={0: 0.9})
+    with pytest.raises(ValueError, match="requires objective_scores"):
+        state.update_state_with_new_program([0], {"system_prompt": "child"}, child, None, 1, "it-1")
+    assert len(state.program_candidates) == len(state.parent_program_for_candidate) == 1
+    assert state.pareto_front_valset == {0: 0.5}

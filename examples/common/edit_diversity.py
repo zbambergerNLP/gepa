@@ -175,16 +175,20 @@ def parse_score(reply: str) -> int | None:
 
 
 def claude_cli_judge(model: str = JUDGE_MODEL, effort: str = JUDGE_EFFORT, timeout: float = 900) -> Judge:
-    """A judge that runs one ``claude -p`` call per pair, with no tools, MCP or CLAUDE.md."""
-    workdir = tempfile.mkdtemp(prefix="edit-diversity-judge-")
+    """A judge that runs one ``claude -p`` call per pair, with no tools, MCP, CLAUDE.md or user settings.
+
+    Each call runs in its own empty temp dir, so ``--setting-sources project``
+    loads no settings or hooks at all.
+    """
     argv = ["claude", "-p", "--model", model, "--effort", effort, "--tools", "", "--no-session-persistence"]
-    argv.append("--strict-mcp-config")
+    argv += ["--strict-mcp-config", "--setting-sources", "project"]
     env = {**os.environ, "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
 
     def judge(prompt: str) -> str:
-        proc = subprocess.run(
-            argv, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=workdir, env=env, check=False
-        )
+        with tempfile.TemporaryDirectory(prefix="edit-diversity-judge-") as workdir:
+            proc = subprocess.run(
+                argv, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=workdir, env=env, check=False
+            )
         if proc.returncode != 0:
             raise RuntimeError(f"claude exited {proc.returncode}: {proc.stderr[-300:]}")
         return proc.stdout
@@ -300,7 +304,11 @@ def main(argv: list[str] | None = None) -> dict[str, dict]:
     if args.window < 2:
         parser.error("--window must be at least 2")
 
-    runs = dict(_parse_run(arg) for arg in args.runs)
+    runs: dict[str, str] = {}
+    for name, path in map(_parse_run, args.runs):
+        if name in runs:
+            parser.error(f"two runs are named {name!r}; name them as NAME=PATH")
+        runs[name] = path
     built = {name: build_edits(*read_run(path)) for name, path in runs.items()}
     edits = {name: run_edits for name, (run_edits, _) in built.items()}
     if not args.report_only:

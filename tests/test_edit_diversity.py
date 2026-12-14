@@ -194,5 +194,13 @@ def test_claude_cli_judge_runs_without_tools_or_claude_md(monkeypatch):
     assert argv[argv.index("--effort") + 1] == "medium"
     assert argv[argv.index("--tools") + 1] == ""
     assert "--strict-mcp-config" in argv and "--no-session-persistence" in argv
+    assert argv[argv.index("--setting-sources") + 1] == "project"
     assert seen["input"] == "the prompt"
     assert seen["env"]["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"
+    assert not Path(seen["cwd"]).exists(), "the judge's temp dir must be removed after the call"
+
+
+def test_main_rejects_two_runs_with_the_same_name(tmp_path):
+    first, second = tmp_path / "a" / "run", tmp_path / "b" / "run"
+    with pytest.raises(SystemExit):
+        ed.main([str(tmp_path / "scores.jsonl"), str(first), str(second), "--report-only"])

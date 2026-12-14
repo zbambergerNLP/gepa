@@ -274,8 +274,8 @@ def test_agent_state_rejected_proposals(run_dir):
 def test_agent_state_rejected_siblings_get_own_dirs(run_dir):
     """A fully rejected multi-proposal batch writes each sibling once.
 
-    The first rejected proposal is ``proposed_candidate`` and keeps the entry's
-    own dir; the others go to ``<id>-r<k>`` with their own minibatch scores.
+    ``proposals[0]`` is ``proposed_candidate`` and keeps the entry's own dir;
+    the others go to ``<id>-r<batch index>`` with their own minibatch scores.
     """
     seed = {"prompt": "hello"}
     valset_out = ValsetEvaluation(
@@ -291,6 +291,8 @@ def test_agent_state_rejected_siblings_get_own_dirs(run_dir):
             "subsample_ids": [k],
             "subsample_scores_before": [0.5],
             "subsample_scores_after": [0.1 * k],
+            "batch_index": k,
+            "candidate_idx": None,
         }
         for k in range(3)
     ]
@@ -303,7 +305,7 @@ def test_agent_state_rejected_siblings_get_own_dirs(run_dir):
         "new_subsample_scores": [0.0],
         "proposal_accepted": False,
         "proposed_candidate": siblings[0]["candidate"],
-        "rejected_proposals": siblings,
+        "batch_proposals": siblings,
     })
 
     state.save(run_dir, write_agent_state=True)

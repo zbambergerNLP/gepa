@@ -701,26 +701,29 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                         self.revision_history_by_candidate[candidate_idx],
                     )
 
-            # Rejected siblings of a multi-proposal batch: one dir each, at
-            # ``<entry id>-r<k>`` (k = position among the batch's rejected
-            # proposals). In a fully rejected batch the first rejected proposal
-            # IS ``proposed_candidate``, already archived at the entry's own
-            # anchor above, so it is not written twice.
-            for k, record in enumerate(entry.get("rejected_proposals") or []):
-                if k == 0 and not candidate_indices:
+            # Every other proposal of a multi-proposal batch: one dir each, at
+            # ``<entry id>-r<batch index>``. Skipped: proposals already archived
+            # above as accepted candidates, and ``proposals[0]`` when nothing was
+            # accepted, because it IS ``proposed_candidate``, already archived at
+            # the entry's own anchor. A proposal that entered the pool in an
+            # iteration that then failed keeps its ``candidate_idx`` here.
+            for record in entry.get("batch_proposals") or []:
+                batch_index = record["batch_index"]
+                record_idx = record.get("candidate_idx")
+                if record_idx in candidate_indices or (batch_index == 0 and not candidate_indices):
                     continue
-                base = f"iterations/{entry_iter_id}-r{k}"
+                base = f"iterations/{entry_iter_id}-r{batch_index}"
                 if os.path.exists(os.path.join(run_dir, base, "meta.json")):
                     continue
                 record_parents = record.get("parent_program_ids") or []
                 write(
                     base,
                     {
-                        "iteration_id": f"{entry_iter_id}-r{k}",
+                        "iteration_id": f"{entry_iter_id}-r{batch_index}",
                         "trace_i": trace_i,
-                        "accepted": False,
+                        "accepted": record_idx is not None,
                         "parent_iteration_ids": [cand_to_iter[p] for p in record_parents if p in cand_to_iter],
-                        "candidate_idx": None,
+                        "candidate_idx": record_idx,
                         "subsample_ids": record.get("subsample_ids"),
                         "subsample_scores_before": record.get("subsample_scores_before"),
                         "subsample_scores_after": record.get("subsample_scores_after"),

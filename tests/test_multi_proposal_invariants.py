@@ -432,3 +432,67 @@ def test_write_agent_state_archives_every_rejected_sibling(tmp_path, selection):
         if meta["accepted"] is False:
             assert meta["subsample_scores_after"] is not None
             assert meta["subsample_ids"]
+
+
+
+@pytest.mark.parametrize("first_selected", [True, False], ids=["proposals0-selected", "other-selected"])
+def test_write_agent_state_archives_batch_when_full_eval_fails(tmp_path, monkeypatch, first_selected):
+    """A full-valset eval that raises after selection must not lose a proposal.
+
+    The batch is not accepted, so ``proposals[0]`` stays at the entry's own dir
+    and every other proposal gets a ``-r<batch index>`` dir, selected or not.
+    """
+    from gepa.core.engine import GEPAEngine
+
+    real_eval = GEPAEngine._evaluate_programs_on_valset
+    real_batch = GEPAEngine._run_reflective_batch
+    batch: dict = {}
+    failed: dict = {}
+
+    def failing_eval(self, candidates, state):
+        prompts = batch.get("prompts") or []
+        if not failed and len(prompts) > 1:
+            selected = [c["system_prompt"] for c in candidates]
+            if (prompts[0] in selected) == first_selected:
+                failed.update(batch)
+                raise RuntimeError("full valset eval failed")
+        return real_eval(self, candidates, state)
+
+    def recording_batch(self, proposals, state):
+        batch["iteration_id"] = state.full_program_trace[-1]["iteration_id"]
+        batch["prompts"] = [p.candidate["system_prompt"] for p in proposals]
+        try:
+            return real_batch(self, proposals, state)
+        finally:
+            batch.clear()
+
+    monkeypatch.setattr(GEPAEngine, "_evaluate_programs_on_valset", failing_eval)
+    monkeypatch.setattr(GEPAEngine, "_run_reflective_batch", recording_batch)
+    run_dir = tmp_path / "failed-eval"
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=400,
+        sampling_strategy=SameParentSampling(n=4),
+        selection_strategy=BestImprovement(),
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+        raise_on_exception=False,
+    )
+    assert failed, "no full valset eval failed after the wanted selection"
+
+    iteration_id, prompts = failed["iteration_id"], failed["prompts"]
+    archived = {}
+    for meta_path in (run_dir / "iterations").glob(f"{iteration_id}*/meta.json"):
+        meta = json.loads(meta_path.read_text())
+        prompt = (meta_path.parent / "components" / "system_prompt.txt").read_text()
+        archived[meta["iteration_id"]] = (prompt, meta["accepted"])
+    expected = {iteration_id: prompts[0]}
+    expected.update({f"{iteration_id}-r{k}": prompt for k, prompt in enumerate(prompts) if k > 0})
+    assert {key: prompt for key, (prompt, _) in archived.items()} == expected
+    assert not any(accepted for _, accepted in archived.values())

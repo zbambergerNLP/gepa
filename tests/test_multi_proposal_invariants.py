@@ -494,7 +494,8 @@ def test_write_agent_state_archives_batch_when_full_eval_fails(tmp_path, monkeyp
     expected = {iteration_id: prompts[0]}
     expected.update({f"{iteration_id}-r{k}": prompt for k, prompt in enumerate(prompts) if k > 0})
     assert {key: prompt for key, (prompt, _) in archived.items()} == expected
-    assert not any(accepted for _, accepted in archived.values())
+    # ``False``, not ``None``: the entry's own dir matches its rejected siblings.
+    assert {key: accepted for key, (_, accepted) in archived.items()} == dict.fromkeys(expected, False)
 
 
 class _RoundRobinSelector:
@@ -599,17 +600,32 @@ class _ReversedAllImprovements(AllImprovements):
         return list(reversed(super().select(proposals, state, criterion)))
 
 
-@pytest.mark.parametrize("site", ["second-add", "inside-first-add"])
-def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypatch, site):
+@pytest.mark.parametrize("write_agent_state", [True, False], ids=["agent-state", "no-agent-state"])
+@pytest.mark.parametrize("site", ["second-add", "inside-first-add", "log-after-first-add"])
+def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypatch, site, write_agent_state):
     """An add of a selected candidate raises partway through a batch.
 
     ``second-add``: the first candidate enters the pool, then the next add
     raises. ``inside-first-add``: the first add raises after the candidate
-    entered the pool (here, while writing its agent files). In both cases each
+    entered the pool (here, while writing its agent files).
+    ``log-after-first-add``: the first add completes, then logging its LM calls
+    raises. In all cases each
     pool candidate's iteration dir must hold its own text and no ``-r`` dir
-    may repeat a pool candidate as rejected.
+    may repeat a pool candidate as rejected. The iteration counts as accepted,
+    and the next iteration tries a merge, as after any new pool candidate.
+    Without ``write_agent_state`` the accept and merge bookkeeping must be the
+    same; only the iteration dir checks are skipped.
     """
     from gepa.core.engine import GEPAEngine
+    from gepa.proposer.merge import MergeProposer
+
+    merge_iterations = []
+
+    def no_merge(self, state):
+        merge_iterations.append(state.i + 1)
+        return None
+
+    monkeypatch.setattr(MergeProposer, "propose", no_merge)
 
     calls = {"n": 0, "failed": False}
     if site == "second-add":
@@ -618,17 +634,28 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
         def failing_add(self, *args, **kwargs):
             calls["n"] += 1
             if calls["n"] == 2 and not calls["failed"]:
-                calls["failed"] = True
+                calls["failed"] = kwargs["state"].i + 1
                 raise RuntimeError("second add failed")
             return real_add(self, *args, **kwargs)
 
         monkeypatch.setattr(GEPAEngine, "_add_evaluated_program", failing_add)
+    elif site == "log-after-first-add":
+        real_log = GEPAEngine._log_proposal_lm_calls
+
+        def failing_log(self, *args, **kwargs):
+            # candidate_idx is -1 for a rejected proposal; fail only after an add.
+            if calls["n"] and not calls["failed"] and kwargs["candidate_idx"] >= 0:
+                calls["failed"] = calls["iteration"]
+                raise TypeError("unloggable metadata")
+            return real_log(self, *args, **kwargs)
+
+        monkeypatch.setattr(GEPAEngine, "_log_proposal_lm_calls", failing_log)
     else:
         real_write = GEPAEngine._write_agent_iteration_files
 
         def failing_write(self, *args, **kwargs):
             if calls["n"] and not calls["failed"]:
-                calls["failed"] = True
+                calls["failed"] = calls["iteration"]
                 raise OSError("disk full")
             return real_write(self, *args, **kwargs)
 
@@ -637,6 +664,7 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
     real_batch = GEPAEngine._run_reflective_batch
 
     def counting_batch(self, proposals, state):
+        calls["iteration"] = state.i + 1
         calls["n"] = 0 if site == "second-add" else len(proposals) > 1
         try:
             return real_batch(self, proposals, state)
@@ -645,6 +673,7 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
 
     monkeypatch.setattr(GEPAEngine, "_run_reflective_batch", counting_batch)
     run_dir = tmp_path / site
+    log = _EventLog()
     gepa.optimize(
         seed_candidate={"system_prompt": "LEVEL=0"},
         trainset=TRAIN,
@@ -654,13 +683,21 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
         max_metric_calls=400,
         sampling_strategy=SameParentSampling(n=4),
         selection_strategy=_ReversedAllImprovements(),
+        use_merge=True,
+        callbacks=[log],
         run_dir=str(run_dir),
-        write_agent_state=True,
+        write_agent_state=write_agent_state,
         seed=0,
         display_progress_bar=False,
         raise_on_exception=False,
     )
-    assert calls["failed"]
+    failed_iteration = calls["failed"]
+    assert failed_iteration
+    ends = {e["iteration"]: e["proposal_accepted"] for e in log.by["on_iteration_end"]}
+    assert ends[failed_iteration] is True
+    assert failed_iteration + 1 in merge_iterations
+    if not write_agent_state:
+        return
 
     state = GEPAState.load(str(run_dir))
     for candidate_idx, iteration_id in state._candidate_idx_to_iteration_id().items():
@@ -681,3 +718,243 @@ def test_write_agent_state_keeps_pool_text_when_an_add_fails(tmp_path, monkeypat
         }
         text = (meta_path.parent / "components" / "system_prompt.txt").read_text()
         assert text not in batch_texts, meta_path.parent.name
+
+
+def test_legacy_trace_keys_match_first_proposal_when_task_zero_fails(tmp_path, monkeypatch):
+    """The legacy ``subsample_ids`` and parent describe the same task as the scores.
+
+    Reflection for task 0 fails in every iteration, so the first proposal comes
+    from a later task. Its minibatch differs from task 0's, so taking the ids
+    from task 0 and the scores from the first proposal would not match.
+    """
+    from gepa.proposer.reflective_mutation.reflective_mutation import ReflectiveMutationProposer
+
+    real = ReflectiveMutationProposer._propose_texts_batch_safe
+
+    def drop_first_job(self, jobs, metadatas):
+        results = list(real(self, jobs, metadatas))
+        return [None, *results[1:]] if len(results) > 1 else results
+
+    monkeypatch.setattr(ReflectiveMutationProposer, "_propose_texts_batch_safe", drop_first_job)
+
+    class RoundRobinSelector:
+        """Cycles through the pool, so the tasks of one batch have different parents."""
+
+        def __init__(self):
+            self.calls = 0
+
+        def select_candidate_idx(self, state):
+            self.calls += 1
+            return self.calls % len(state.program_candidates)
+
+    run_dir = tmp_path / "task-zero-fails"
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=200,
+        sampling_strategy=IndependentSampling(n=3),
+        candidate_selection_strategy=RoundRobinSelector(),
+        selection_strategy=BestImprovement(),
+        run_dir=str(run_dir),
+        seed=0,
+        display_progress_bar=False,
+    )
+
+    checked = parent_checked = 0
+    for entry in GEPAState.load(str(run_dir)).full_program_trace:
+        tasks = entry.get("tasks") or []
+        scored = [task for task in tasks if "new_subsample_scores" in task]
+        if len(tasks) < 2 or not scored:
+            continue
+        first = scored[0]
+        assert entry["subsample_ids"] == first["subsample_ids"]
+        assert entry["selected_program_candidate"] == first["parent_idx"]
+        assert entry["subsample_scores"] == first["subsample_scores"]
+        checked += tasks[0]["subsample_ids"] != first["subsample_ids"]
+        parent_checked += tasks[0]["parent_idx"] != first["parent_idx"]
+    assert checked, "no iteration where task 0's minibatch differs from the first proposal's"
+    assert parent_checked, "no iteration where task 0's parent differs from the first proposal's"
+
+
+class _SelectionRaisesOnce(BestImprovement):
+    """Raises the first time it selects from a batch of more than one proposal."""
+
+    def __init__(self):
+        super().__init__()
+        self.raised = False
+
+    def select(self, proposals, state, criterion):
+        if not self.raised and len(proposals) > 1:
+            self.raised = True
+            raise RuntimeError("selection failed")
+        return super().select(proposals, state, criterion)
+
+
+@pytest.mark.parametrize("site", ["selection-raises", "first-add-rolled-back"])
+def test_write_agent_state_marks_entry_not_accepted_when_batch_fails(tmp_path, monkeypatch, site):
+    """A batch that fails before any candidate stays in the pool is not accepted.
+
+    ``selection-raises``: the selection strategy raises. ``first-add-rolled-back``:
+    the first add of the batch raises inside the state update, which rolls
+    the candidate back out of the pool. Every dir of the batch must say
+    ``accepted: false`` with no ``candidate_idx``, and the iteration end event
+    must report no accepted proposal.
+    """
+    from gepa.core.engine import GEPAEngine
+
+    batch: dict = {}
+    failed: dict = {}
+    real_batch = GEPAEngine._run_reflective_batch
+
+    def recording_batch(self, proposals, state):
+        batch.update(iteration_id=state.full_program_trace[-1]["iteration_id"], iteration=state.i + 1)
+        batch["armed"] = len(proposals) > 1
+        try:
+            return real_batch(self, proposals, state)
+        finally:
+            batch.clear()
+
+    monkeypatch.setattr(GEPAEngine, "_run_reflective_batch", recording_batch)
+    selection = _SelectionRaisesOnce() if site == "selection-raises" else BestImprovement()
+    if site == "first-add-rolled-back":
+        real_step = GEPAState._update_pareto_front_for_val_id
+
+        def failing_step(self, *args, **kwargs):
+            real_step(self, *args, **kwargs)
+            if batch.get("armed") and not failed:
+                failed.update(batch)
+                raise OSError("disk full")
+
+        monkeypatch.setattr(GEPAState, "_update_pareto_front_for_val_id", failing_step)
+    else:
+        real_select = selection.select
+
+        def recording_select(proposals, state, criterion):
+            if not failed and len(proposals) > 1:
+                failed.update(batch)
+            return real_select(proposals, state, criterion)
+
+        monkeypatch.setattr(selection, "select", recording_select)
+
+    run_dir = tmp_path / site
+    log = _EventLog()
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=400,
+        sampling_strategy=SameParentSampling(n=4),
+        selection_strategy=selection,
+        callbacks=[log],
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+        raise_on_exception=False,
+    )
+    assert failed, "no batch failed"
+
+    metas = [json.loads(p.read_text()) for p in (run_dir / "iterations").glob(f"{failed['iteration_id']}*/meta.json")]
+    assert len(metas) > 1
+    assert all(meta["accepted"] is False and meta["candidate_idx"] is None for meta in metas), metas
+    ends = {e["iteration"]: e["proposal_accepted"] for e in log.by["on_iteration_end"]}
+    assert ends[failed["iteration"]] is False
+    assert GEPAState.load(str(run_dir)).is_consistent()
+
+
+@pytest.mark.parametrize("write_agent_state", [True, False], ids=["agent-state", "no-agent-state"])
+@pytest.mark.parametrize("outcome", ["full-eval-fails", "subsample-rejected", "add-fails-after-pool"])
+def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch, outcome, write_agent_state):
+    """A merge archives ``accepted`` as whether it entered the pool, never ``null``.
+
+    A merge rejected on its subsample, or whose full eval fails, is not
+    accepted. A merge whose add fails after it entered the pool is accepted,
+    uses up one merge attempt and one due merge, and its iteration end event
+    says so. Without ``write_agent_state`` only the meta.json checks are skipped.
+    """
+    from gepa.core.engine import GEPAEngine
+    from gepa.proposer.base import CandidateProposal
+    from gepa.proposer.merge import MergeProposer
+
+    merged = {"system_prompt": "LEVEL=0 merged"}
+    merge: dict = {}
+
+    def fake_propose(self, state):
+        if merge:
+            return None
+        merge.update(iteration_id=state.full_program_trace[-1]["iteration_id"], iteration=state.i + 1, proposer=self)
+        merge["merges_due_before"] = self.merges_due
+        # A real merge spends calls on its subsample eval. Without them the
+        # engine sees no progress and stops on the failed full eval.
+        state.increment_evals(2)
+        after = [-1.0] if outcome == "subsample-rejected" else [1.0]
+        return CandidateProposal(
+            candidate=merged,
+            parent_program_ids=[0, 1],
+            subsample_scores_before=[0.0, 0.0],
+            subsample_scores_after=after,
+            tag="merge",
+        )
+
+    real_eval = GEPAEngine._evaluate_programs_on_valset
+
+    def failing_eval(self, candidates, state):
+        if merged in candidates:
+            raise RuntimeError("full valset eval failed")
+        return real_eval(self, candidates, state)
+
+    real_write = GEPAEngine._write_agent_iteration_files
+
+    def failing_write(self, iteration_id, valset_evaluation):
+        if iteration_id == merge.get("iteration_id"):
+            raise OSError("disk full")
+        return real_write(self, iteration_id, valset_evaluation)
+
+    monkeypatch.setattr(MergeProposer, "propose", fake_propose)
+    if outcome == "add-fails-after-pool":
+        monkeypatch.setattr(GEPAEngine, "_write_agent_iteration_files", failing_write)
+    else:
+        monkeypatch.setattr(GEPAEngine, "_evaluate_programs_on_valset", failing_eval)
+    run_dir = tmp_path / outcome
+    log = _EventLog()
+
+    class _MergesDueAtEnd:
+        def on_iteration_end(self, event):
+            if merge and event["iteration"] == merge["iteration"]:
+                merge["merges_due_after"] = merge["proposer"].merges_due
+
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=200,
+        use_merge=True,
+        callbacks=[log, _MergesDueAtEnd()],
+        run_dir=str(run_dir),
+        write_agent_state=write_agent_state,
+        seed=0,
+        display_progress_bar=False,
+        raise_on_exception=False,
+    )
+    assert merge, "no merge was attempted"
+    pooled = outcome == "add-fails-after-pool"
+    ends = {e["iteration"]: e["proposal_accepted"] for e in log.by["on_iteration_end"]}
+    assert ends[merge["iteration"]] is pooled
+    assert merge["proposer"].total_merges_tested == int(pooled)
+    assert merge["merges_due_after"] == merge["merges_due_before"] - int(pooled)
+    if not write_agent_state:
+        return
+    meta = json.loads((run_dir / "iterations" / merge["iteration_id"] / "meta.json").read_text())
+    if pooled:
+        assert meta["accepted"] is True
+        assert meta["candidate_idx"] is not None
+        assert (run_dir / "iterations" / merge["iteration_id"] / "components").exists()
+    else:
+        assert meta["accepted"] is False

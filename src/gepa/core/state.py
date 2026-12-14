@@ -1,13 +1,14 @@
 # Copyright (c) 2025 Lakshya A Agrawal and the GEPA contributors
 # https://github.com/gepa-ai/gepa
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Generic, Literal, TypeAlias
@@ -1457,7 +1458,11 @@ class GEPAState(Generic[RolloutOutput, DataId]):
         Raises:
             TypeError: Proposal history metadata has invalid types.
             ValueError: Proposal history metadata has invalid roles, fields, or
-                snapshot lengths.
+                snapshot lengths, or an objective frontier gets no objective
+                scores. The objective check runs before any change.
+
+        Any exception restores the candidate lists, frontiers and best outputs,
+        and removes this add's best-output files, before it propagates.
         """
         # ``iteration_id`` is the on-disk iteration id for the proposal that
         # produced this candidate — the random anchor stamped on its trace
@@ -1465,6 +1470,114 @@ class GEPAState(Generic[RolloutOutput, DataId]):
         # caller hasn't plumbed it (e.g. the merge path).
         if iteration_id is None:
             iteration_id = self.current_iteration_id()
+        if (
+            self.frontier_type in ("objective", "hybrid", "cartesian")
+            and not valset_evaluation.objective_scores_by_val_id
+        ):
+            raise ValueError(
+                f"frontier_type='{self.frontier_type}' requires objective_scores to be provided by the evaluator, "
+                f"but none were found in the evaluation result."
+            )
+        # The update is all-or-nothing: a failure part of the way through
+        # (for example, an OSError when a best output is written) restores
+        # every list and frontier, so the per-candidate lists stay aligned.
+        snapshot = self._candidate_state_snapshot()
+        try:
+            return self._append_new_program(
+                parent_program_idx,
+                new_program,
+                valset_evaluation,
+                run_dir,
+                num_metric_calls_by_discovery_of_new_program,
+                iteration_id,
+                proposal_metadata,
+            )
+        except BaseException:
+            self._restore_candidate_state(snapshot)
+            if run_dir is not None:
+                self._remove_best_output_files(
+                    run_dir, snapshot["program_candidates"], valset_evaluation.scores_by_val_id
+                )
+            raise
+
+    _CANDIDATE_LISTS: ClassVar[tuple[str, ...]] = (
+        "program_candidates",
+        "revision_history_by_candidate",
+        "iteration_ids_by_candidate_idx",
+        "num_metric_calls_by_discovery",
+        "named_predictor_id_to_update_next_for_program_candidate",
+        "parent_program_for_candidate",
+        "prog_candidate_val_subscores",
+        "prog_candidate_objective_scores",
+    )
+    _FRONTIER_SCORES: ClassVar[tuple[str, ...]] = (
+        "pareto_front_valset",
+        "objective_pareto_front",
+        "pareto_front_cartesian",
+    )
+    _FRONTIER_MEMBERS: ClassVar[tuple[str, ...]] = (
+        "program_at_pareto_front_valset",
+        "program_at_pareto_front_objectives",
+        "program_at_pareto_front_cartesian",
+    )
+
+    def _candidate_state_snapshot(self) -> dict[str, Any]:
+        """Copy what ``update_state_with_new_program`` changes, for a rollback."""
+        snapshot: dict[str, Any] = {name: len(getattr(self, name)) for name in self._CANDIDATE_LISTS}
+        for name in self._FRONTIER_SCORES:
+            snapshot[name] = dict(getattr(self, name))
+        for name in self._FRONTIER_MEMBERS:
+            snapshot[name] = {key: set(front) for key, front in getattr(self, name).items()}
+        if self.best_outputs_valset is not None:
+            snapshot["best_outputs_valset"] = {key: list(outs) for key, outs in self.best_outputs_valset.items()}
+        return snapshot
+
+    def _restore_candidate_state(self, snapshot: dict[str, Any]) -> None:
+        """Undo a partial ``update_state_with_new_program`` in place."""
+        for name in self._CANDIDATE_LISTS:
+            del getattr(self, name)[snapshot[name] :]
+        for name in (*self._FRONTIER_SCORES, *self._FRONTIER_MEMBERS, "best_outputs_valset"):
+            if name in snapshot:
+                current = getattr(self, name)
+                current.clear()
+                current.update(snapshot[name])
+
+    def _remove_best_output_files(self, run_dir: str, program_idx: ProgramIdx, val_ids: Iterable[DataId]) -> None:
+        """Remove the best-output files that a rolled-back add wrote.
+
+        A later candidate gets the same index, so a file left behind would
+        name it as a best output that it never was. The paths are built the
+        same way as in ``_update_pareto_front_for_val_id``. Task dirs that are
+        empty after the removal are removed too, up to (not including)
+        ``generated_best_outputs_valset``. A nested val id such as ``"a/b"``
+        has more than one such dir.
+        """
+        root = os.path.join(run_dir, "generated_best_outputs_valset")
+        # A cleanup error must not hide the error that started the rollback.
+        for val_id in val_ids:
+            task_dir = os.path.join(root, f"task_{val_id}")
+            path = os.path.join(task_dir, f"iter_{self.i + 1}_prog_{program_idx}.json")
+            if not os.path.exists(path):
+                continue
+            with contextlib.suppress(OSError):
+                os.remove(path)
+            # rmdir fails on a dir that is not empty, which ends the walk.
+            with contextlib.suppress(OSError):
+                while os.path.normpath(task_dir) != os.path.normpath(root):
+                    os.rmdir(task_dir)
+                    task_dir = os.path.dirname(task_dir)
+
+    def _append_new_program(
+        self,
+        parent_program_idx: list[ProgramIdx],
+        new_program: dict[str, str],
+        valset_evaluation: ValsetEvaluation,
+        run_dir: str | None,
+        num_metric_calls_by_discovery_of_new_program: int,
+        iteration_id: str,
+        proposal_metadata: Mapping[str, Any] | None,
+    ) -> ProgramIdx:
+        """Do the appends of ``update_state_with_new_program`` (see there)."""
         parent_histories = [
             self._proposal_parent_history(parent_idx, proposal_metadata)
             for parent_idx in parent_program_idx
@@ -1503,13 +1616,6 @@ class GEPAState(Generic[RolloutOutput, DataId]):
             )
 
         self._update_objective_pareto_front(objective_scores, new_program_idx)
-
-        if self.frontier_type in ("objective", "hybrid", "cartesian"):
-            if not valset_evaluation.objective_scores_by_val_id:
-                raise ValueError(
-                    f"frontier_type='{self.frontier_type}' requires objective_scores to be provided by the evaluator, "
-                    f"but none were found in the evaluation result."
-                )
 
         if self.frontier_type == "cartesian":
             assert valset_evaluation.objective_scores_by_val_id is not None  # Validated above

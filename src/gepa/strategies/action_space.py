@@ -330,6 +330,9 @@ class VerbalizedActionSelector(Generic[SelectableItemT]):
         ZeroDivisionError: ``k`` is zero and ``tau`` is omitted.
     """
 
+    # Subclasses may replace the menu prompt; it must keep the same format fields.
+    prompt_template: str = VERBALIZED_ACTION_PROMPT
+
     def __init__(
         self,
         actions: list[SelectableItemT],
@@ -538,7 +541,7 @@ class VerbalizedActionSelector(Generic[SelectableItemT]):
                 else "This is the sole applicability judgment; "
                 "downstream roles realize whichever action is sampled without reclassifying it."
             )
-        prompt = VERBALIZED_ACTION_PROMPT.format(
+        prompt = self.prompt_template.format(
             current_prompt=candidate,
             prompt_chars=len(candidate),
             feedback_summary=feedback_summary,

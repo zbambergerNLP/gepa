@@ -1,0 +1,375 @@
+"""Counterfactual reflection: verbalized sampling one step above the edit.
+
+For each reflection job, the proposer makes three language-model passes:
+
+1. Counterfactual pass. For each failed example, the model finds the decisive
+   agent step, lists alternative actions the agent could have taken at that
+   step, and writes one reflection (an instruction-level lesson) per
+   alternative.
+2. Selection pass. The pooled reflections form the menu of a
+   :class:`~gepa.strategies.action_space.VerbalizedActionSelector`. The model
+   verbalizes a distribution over them and one is drawn from the tail
+   (``p < tau``), as in the stateless verbalized-sampling arm.
+3. Edit pass. The vanilla reflection prompt is rendered with the chosen
+   reflection appended as the direction of the edit.
+
+When the counterfactual pass yields no parsable alternatives, the edit pass runs
+without a direction and the proposal records the fallback.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from gepa.proposer.reflective_mutation.base import LanguageModel
+from gepa.proposer.reflective_mutation.reflection_lm import (
+    ReflectionJob,
+    ReflectionProposal,
+    StatelessReflectionLM,
+)
+from gepa.strategies.action_space import DEFAULT_VERBALIZED_ACTION_K, VerbalizedActionSelector
+from gepa.strategies.instruction_proposal import InstructionProposalSignature
+from gepa.strategies.text_limits import TextLimitError, TextLimits
+
+COUNTERFACTUAL_POLICY_VERSION = 1
+DEFAULT_COUNTERFACTUAL_ALTERNATIVES = 3
+
+COUNTERFACTUAL_PROMPT_TEMPLATE = """I provided an assistant with the following instructions to perform a task for me:
+```
+<curr_param>
+```
+
+The following are examples of task inputs, the assistant's trajectory or response for each, and feedback:
+```
+<side_info>
+```
+
+Your task is counterfactual analysis of the failures. Do not rewrite the instructions yet.
+
+For each example where the assistant failed or fell short of full marks:
+1. Find the decisive step: the single step in the trajectory (a tool call, a decision, or a part of the final \
+answer) where a different choice would most likely have changed the outcome.
+2. List {n_alternatives} different actions the assistant could plausibly have taken at that step instead. Make \
+them meaningfully different from each other, not rewordings of one idea.
+3. For each alternative, write one reflection: the general lesson, stated as guidance for the instructions, that \
+would lead the assistant to take that alternative in similar situations. Keep it general; do not name this \
+example's specific entities unless the lesson depends on them.
+
+Skip examples that fully succeeded. Return only:
+<response>
+<trace example="1">
+<decisive_step>the step and what the assistant did there</decisive_step>
+<alternative>
+<action>what the assistant could have done instead</action>
+<reflection>the instruction-level lesson that leads to this action</reflection>
+</alternative>
+...repeat for {n_alternatives} alternatives...
+</trace>
+...repeat for each failed example...
+</response>
+"""
+
+COUNTERFACTUAL_SELECTOR_PROMPT = """\
+Choose which counterfactual reflection should drive the next edit of the document.
+
+## Current document component
+```
+{current_prompt}
+```
+Current component length: {prompt_chars} characters.
+
+## Recent feedback summary
+{feedback_summary}
+
+## Counterfactual reflections
+Each option names a decisive step in a failed trajectory, an alternative action at that step, and the lesson \
+that would lead to it.
+{action_menu}
+
+Score {k} candidate reflections by how likely an edit that follows each one is to improve the document given \
+the feedback. In each <probability> field, give a finite nonnegative relative weight. The harness normalizes \
+these weights; they do not need to sum to 1. Do not calculate or repeatedly adjust their sum. {weight_rule}
+{support_rule}
+
+Consider less obvious reflections when the feedback supports them.
+
+Return:
+<response>
+<candidate>
+<action>menu_id_here</action>
+<reasoning>why an edit following this reflection would help</reasoning>
+<probability>0.XX</probability>
+</candidate>
+...repeat for {k} candidates...
+</response>
+"""
+
+EDIT_DIRECTION_SUFFIX = """
+
+## Direction for this edit
+A counterfactual analysis of one failed example found this decisive step:
+{decisive_step}
+
+At that step the assistant could instead have done this:
+{action}
+
+The lesson that leads to that action:
+{reflection}
+
+Write the new instruction so that it applies this lesson. Keep the parts of the current instruction that still \
+work. Provide the new instructions within ``` blocks."""
+
+_TRACE_RE = re.compile(r"<trace\b[^>]*>(.*?)</trace>", re.DOTALL | re.IGNORECASE)
+_ALTERNATIVE_RE = re.compile(r"<alternative\b[^>]*>(.*?)</alternative>", re.DOTALL | re.IGNORECASE)
+
+
+def _tag(text: str, name: str) -> str:
+    match = re.search(rf"<{name}\b[^>]*>(.*?)</{name}>", text, re.DOTALL | re.IGNORECASE)
+    return match.group(1).strip() if match else ""
+
+
+@dataclass(frozen=True)
+class CounterfactualIdea:
+    """One alternative action at a decisive step, with its reflection.
+
+    Attributes:
+        menu_id: Stable selector identifier ``t{trace}.a{alternative}``.
+        trace: One-based index of the trace block in the counterfactual output.
+        decisive_step: The step where a different choice would change the outcome.
+        action: The alternative action at that step.
+        reflection: The instruction-level lesson that leads to the action.
+    """
+
+    menu_id: str
+    trace: int
+    decisive_step: str
+    action: str
+    reflection: str
+
+    @property
+    def menu_description(self) -> str:
+        """Render the idea as one selector menu line."""
+        return f"[step] {self.decisive_step} | [alternative] {self.action} | [lesson] {self.reflection}"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON-serializable form recorded in proposal metadata."""
+        return {
+            "id": self.menu_id,
+            "trace": self.trace,
+            "decisive_step": self.decisive_step,
+            "action": self.action,
+            "reflection": self.reflection,
+        }
+
+
+def parse_counterfactual_ideas(raw_output: str) -> list[CounterfactualIdea]:
+    """Parse counterfactual alternatives from one model response.
+
+    Trace blocks without a decisive step and alternatives without both an
+    action and a reflection are skipped.
+
+    Args:
+        raw_output: Model response in the counterfactual XML format.
+
+    Returns:
+        Ideas in response order with unique ``t{i}.a{j}`` identifiers.
+    """
+    ideas: list[CounterfactualIdea] = []
+    for trace_index, trace_body in enumerate(_TRACE_RE.findall(raw_output), start=1):
+        decisive_step = _tag(trace_body, "decisive_step")
+        if not decisive_step:
+            continue
+        for alt_index, alt_body in enumerate(_ALTERNATIVE_RE.findall(trace_body), start=1):
+            action = _tag(alt_body, "action")
+            reflection = _tag(alt_body, "reflection")
+            if action and reflection:
+                ideas.append(
+                    CounterfactualIdea(f"t{trace_index}.a{alt_index}", trace_index, decisive_step, action, reflection)
+                )
+    return ideas
+
+
+class CounterfactualIdeaSelector(VerbalizedActionSelector[CounterfactualIdea]):
+    """Verbalized tail sampling over counterfactual reflections instead of a fixed catalog."""
+
+    prompt_template = COUNTERFACTUAL_SELECTOR_PROMPT
+
+
+def counterfactual_policy_contract(
+    n_alternatives: int = DEFAULT_COUNTERFACTUAL_ALTERNATIVES,
+    k: int = DEFAULT_VERBALIZED_ACTION_K,
+    tau: float | None = None,
+) -> dict[str, Any]:
+    """Describe the counterfactual policy for run contracts.
+
+    Args:
+        n_alternatives: Alternatives requested per decisive step.
+        k: Maximum candidates the selector scores per job.
+        tau: Fixed tail threshold, or ``None`` for ``1 / k_effective`` per job.
+
+    Returns:
+        JSON-serializable policy fields used for reproducible runs.
+    """
+    return {
+        "version": COUNTERFACTUAL_POLICY_VERSION,
+        "branch_point": "decisive_agent_step",
+        "n_alternatives": n_alternatives,
+        "k": k,
+        "k_effective": "min(k, pool_size)",
+        "tau": tau if tau is not None else "1/k_effective",
+        "sampling": "tail",
+        "selection_granularity": "per_job",
+    }
+
+
+class CounterfactualReflectionLM(StatelessReflectionLM):
+    """Propose edits from tail-sampled counterfactual reflections.
+
+    Args:
+        lm: Model used for the counterfactual, selection, and edit passes.
+        n_alternatives: Alternative actions requested per decisive step.
+        k: Maximum candidates the selector scores; each job uses
+            ``min(k, pool_size)``.
+        tau: Fixed tail threshold, or ``None`` for ``1 / k_effective``.
+        reflection_prompt_template: Edit-pass template override, as for
+            :class:`StatelessReflectionLM`.
+        logger: Optional run logger.
+        rng: Seeded sampling RNG; rebound to the run RNG through ``bind_rng``.
+        text_limits: Optional prompt and document limits.
+
+    Raises:
+        ValueError: ``n_alternatives`` or ``k`` is below one.
+    """
+
+    def __init__(
+        self,
+        lm: LanguageModel,
+        *,
+        n_alternatives: int = DEFAULT_COUNTERFACTUAL_ALTERNATIVES,
+        k: int = DEFAULT_VERBALIZED_ACTION_K,
+        tau: float | None = None,
+        reflection_prompt_template: str | dict[str, str] | None = None,
+        logger: Any | None = None,
+        rng: random.Random | None = None,
+        text_limits: TextLimits | None = None,
+    ):
+        if n_alternatives < 1:
+            raise ValueError("n_alternatives must be at least 1")
+        if k < 1:
+            raise ValueError("k must be at least 1")
+        super().__init__(
+            lm,
+            reflection_prompt_template=reflection_prompt_template,
+            logger=logger,
+            rng=rng,
+            text_limits=text_limits,
+        )
+        self.n_alternatives = n_alternatives
+        self.k = k
+        self.tau = tau
+
+    def _select_idea(
+        self, ideas: list[CounterfactualIdea], current_text: str, feedback: str
+    ) -> tuple[CounterfactualIdea, dict[str, Any]]:
+        k_effective = min(self.k, len(ideas))
+        selector = CounterfactualIdeaSelector(
+            ideas, self.lm, k=k_effective, tau=self.tau, rng=self.rng, text_limits=self.text_limits
+        )
+        chosen = selector.select(1, self.rng, candidate=current_text, feedback_summary=feedback)[0]
+        return chosen, {**selector.history[-1], "k": k_effective}
+
+    def reflect_many(self, jobs: list[ReflectionJob]) -> list[tuple[ReflectionProposal, StatelessReflectionLM]]:
+        """Run the counterfactual, selection, and edit passes for every job.
+
+        Counterfactual prompts for all jobs go out as one batch, then each job
+        makes one selector call, then all edit prompts go out as one batch.
+
+        Args:
+            jobs: ``(candidate, reflective_dataset, components_to_update)``
+                triples, each selecting exactly one component.
+
+        Returns:
+            One ``(proposal, self)`` pair per job, in job order.
+
+        Raises:
+            ValueError: A job selects other than exactly one component.
+        """
+        for _candidate, _dataset, components in jobs:
+            if len(components) != 1:
+                raise ValueError("Counterfactual reflection requires exactly one component per job.")
+
+        proposals = [ReflectionProposal(new_texts={}, prompts={}, raw_lm_outputs={}) for _ in jobs]
+        active: list[int] = []
+        for job_idx, (_candidate, dataset, components) in enumerate(jobs):
+            if dataset.get(components[0]):
+                active.append(job_idx)
+            else:
+                self._log(f"Component '{components[0]}' is not in reflective dataset. Skipping.")
+
+        cf_rendered = []
+        for job_idx in active:
+            candidate, dataset, (name,) = jobs[job_idx]
+            template = COUNTERFACTUAL_PROMPT_TEMPLATE.replace("{n_alternatives}", str(self.n_alternatives))
+            cf_rendered.append(self._render(candidate[name], dataset[name], template))
+        cf_outputs = self._batch_complete([r[0] for r in cf_rendered], [r[1] for r in cf_rendered])
+
+        edit_jobs: list[int] = []
+        edit_rendered = []
+        for job_idx, cf_output in zip(active, cf_outputs, strict=True):
+            candidate, dataset, (name,) = jobs[job_idx]
+            metadata = proposals[job_idx].metadata
+            metadata["action"] = "counterfactual"
+            metadata["counterfactual_raw_output"] = cf_output
+            ideas = parse_counterfactual_ideas(cf_output or "")
+            metadata["counterfactual_pool"] = [idea.to_dict() for idea in ideas]
+            prompt, messages = self._render(candidate[name], dataset[name], self._resolve_template(name))
+            if ideas:
+                feedback = self._summarize_feedback({name: dataset[name]}, self.text_limits.stateless_feedback_chars)
+                idea, selector_record = self._select_idea(ideas, candidate[name], feedback)
+                metadata["counterfactual_choice"] = idea.menu_id
+                metadata["counterfactual_selector"] = selector_record
+                suffix = EDIT_DIRECTION_SUFFIX.format(
+                    decisive_step=idea.decisive_step, action=idea.action, reflection=idea.reflection
+                )
+                prompt, messages = self._append_direction(prompt, suffix)
+            else:
+                metadata["counterfactual_fallback"] = True
+                self._log("Counterfactual pass returned no alternatives; editing without a direction.")
+            edit_jobs.append(job_idx)
+            edit_rendered.append((prompt, messages))
+
+        edit_outputs = self._batch_complete([r[0] for r in edit_rendered], [r[1] for r in edit_rendered])
+        for job_idx, (prompt, _messages), raw_output in zip(edit_jobs, edit_rendered, edit_outputs, strict=True):
+            if raw_output is None:
+                continue
+            candidate, _dataset, (name,) = jobs[job_idx]
+            new_text = InstructionProposalSignature.output_extractor(raw_output.strip())["new_instruction"]
+            try:
+                self.text_limits.check_candidate({**candidate, name: new_text})
+            except TextLimitError as exc:
+                self._log(str(exc))
+                proposals[job_idx].metadata.setdefault("length_capped_dropped", []).append(name)
+                continue
+            proposals[job_idx].new_texts[name] = new_text
+            proposals[job_idx].prompts[name] = prompt
+            proposals[job_idx].raw_lm_outputs[name] = raw_output
+        return [(proposal, self) for proposal in proposals]
+
+    @staticmethod
+    def _append_direction(prompt: Any, suffix: str) -> tuple[Any, list[dict[str, Any]]]:
+        if isinstance(prompt, str):
+            prompt = prompt + suffix
+        else:
+            for msg in reversed(prompt):
+                if msg.get("role") == "user":
+                    content = msg["content"]
+                    if isinstance(content, str):
+                        msg["content"] = content + suffix
+                    else:
+                        content.append({"type": "text", "text": suffix})
+                    break
+        messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
+        return prompt, messages

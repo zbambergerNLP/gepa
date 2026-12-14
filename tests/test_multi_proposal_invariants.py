@@ -699,7 +699,28 @@ def test_legacy_trace_keys_match_first_proposal_when_task_zero_fails(tmp_path, m
         results = list(real(self, jobs, metadatas))
         return [None, *results[1:]] if len(results) > 1 else results
 
+    from gepa.logging.experiment_tracker import ExperimentTracker
+
     monkeypatch.setattr(ReflectiveMutationProposer, "_propose_texts_batch_safe", drop_first_job)
+    # The last tracker value of each step wins, as it does in the trackers.
+    tracked_parent: dict = {}
+
+    def record_metrics(self, metrics, step=None):
+        if "selected_program_candidate" in metrics:
+            tracked_parent[step] = metrics["selected_program_candidate"]
+
+    monkeypatch.setattr(ExperimentTracker, "log_metrics", record_metrics)
+
+    class RoundRobinSelector:
+        """Cycles through the pool, so the tasks of one batch have different parents."""
+
+        def __init__(self):
+            self.calls = 0
+
+        def select_candidate_idx(self, state):
+            self.calls += 1
+            return self.calls % len(state.program_candidates)
+
     run_dir = tmp_path / "task-zero-fails"
     gepa.optimize(
         seed_candidate={"system_prompt": "LEVEL=0"},
@@ -709,13 +730,14 @@ def test_legacy_trace_keys_match_first_proposal_when_task_zero_fails(tmp_path, m
         reflection_lm=SyntheticReflectionLM(),
         max_metric_calls=200,
         sampling_strategy=IndependentSampling(n=3),
+        candidate_selection_strategy=RoundRobinSelector(),
         selection_strategy=BestImprovement(),
         run_dir=str(run_dir),
         seed=0,
         display_progress_bar=False,
     )
 
-    checked = 0
+    checked = parent_checked = 0
     for entry in GEPAState.load(str(run_dir)).full_program_trace:
         tasks = entry.get("tasks") or []
         scored = [task for task in tasks if "new_subsample_scores" in task]
@@ -725,5 +747,63 @@ def test_legacy_trace_keys_match_first_proposal_when_task_zero_fails(tmp_path, m
         assert entry["subsample_ids"] == first["subsample_ids"]
         assert entry["selected_program_candidate"] == first["parent_idx"]
         assert entry["subsample_scores"] == first["subsample_scores"]
+        assert tracked_parent[entry["i"] + 1] == first["parent_idx"]
         checked += tasks[0]["subsample_ids"] != first["subsample_ids"]
+        parent_checked += tasks[0]["parent_idx"] != first["parent_idx"]
     assert checked, "no iteration where task 0's minibatch differs from the first proposal's"
+    assert parent_checked, "no iteration where task 0's parent differs from the first proposal's"
+
+
+@pytest.mark.parametrize("outcome", ["full-eval-fails", "subsample-rejected"])
+def test_write_agent_state_marks_failed_merge_not_accepted(tmp_path, monkeypatch, outcome):
+    """A merge that does not enter the pool archives ``accepted: false``, not ``null``."""
+    from gepa.core.engine import GEPAEngine
+    from gepa.proposer.base import CandidateProposal
+    from gepa.proposer.merge import MergeProposer
+
+    merged = {"system_prompt": "LEVEL=0 merged"}
+    merge: dict = {}
+
+    def fake_propose(self, state):
+        if merge:
+            return None
+        merge["iteration_id"] = state.full_program_trace[-1]["iteration_id"]
+        # A real merge spends calls on its subsample eval. Without them the
+        # engine sees no progress and stops on the failed full eval.
+        state.increment_evals(2)
+        after = [1.0] if outcome == "full-eval-fails" else [-1.0]
+        return CandidateProposal(
+            candidate=merged,
+            parent_program_ids=[0, 1],
+            subsample_scores_before=[0.0, 0.0],
+            subsample_scores_after=after,
+            tag="merge",
+        )
+
+    real_eval = GEPAEngine._evaluate_programs_on_valset
+
+    def failing_eval(self, candidates, state):
+        if merged in candidates:
+            raise RuntimeError("full valset eval failed")
+        return real_eval(self, candidates, state)
+
+    monkeypatch.setattr(MergeProposer, "propose", fake_propose)
+    monkeypatch.setattr(GEPAEngine, "_evaluate_programs_on_valset", failing_eval)
+    run_dir = tmp_path / outcome
+    gepa.optimize(
+        seed_candidate={"system_prompt": "LEVEL=0"},
+        trainset=TRAIN,
+        valset=TRAIN,
+        adapter=SyntheticAdapter(),
+        reflection_lm=SyntheticReflectionLM(),
+        max_metric_calls=200,
+        use_merge=True,
+        run_dir=str(run_dir),
+        write_agent_state=True,
+        seed=0,
+        display_progress_bar=False,
+        raise_on_exception=False,
+    )
+    assert merge, "no merge was attempted"
+    meta = json.loads((run_dir / "iterations" / merge["iteration_id"] / "meta.json").read_text())
+    assert meta["accepted"] is False

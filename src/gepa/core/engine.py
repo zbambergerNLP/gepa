@@ -1329,6 +1329,13 @@ class GEPAEngine(Generic[DataId, DataInst, Trajectory, RolloutOutput]):
                                 ),
                             )
 
+                            # Until the merged candidate enters the pool, the
+                            # entry is not accepted: a rejected merge, or a failed
+                            # full eval or add, writes ``accepted: false``, not
+                            # ``null``. An accepted merge sets ``True`` below.
+                            if self.write_agent_state:
+                                state.full_program_trace[-1]["proposal_accepted"] = False
+
                             if new_sum >= max(parent_sums):
                                 # ACCEPTED: consume one merge attempt and record it
                                 new_idx, _ = self._run_full_eval_and_add(

@@ -1,6 +1,8 @@
 # Copyright (c) 2025 Lakshya A Agrawal and the GEPA contributors
 # https://github.com/gepa-ai/gepa
 
+import contextlib
+import glob
 import hashlib
 import json
 import os
@@ -1489,6 +1491,8 @@ class GEPAState(Generic[RolloutOutput, DataId]):
             )
         except BaseException:
             self._restore_candidate_state(snapshot)
+            if run_dir is not None:
+                self._remove_best_output_files(run_dir, snapshot["program_candidates"])
             raise
 
     _CANDIDATE_LISTS: ClassVar[tuple[str, ...]] = (
@@ -1532,6 +1536,23 @@ class GEPAState(Generic[RolloutOutput, DataId]):
                 current = getattr(self, name)
                 current.clear()
                 current.update(snapshot[name])
+
+    def _remove_best_output_files(self, run_dir: str, program_idx: ProgramIdx) -> None:
+        """Remove the best-output files that a rolled-back add wrote.
+
+        A later candidate gets the same index, so a file left behind would
+        name it as a best output that it never was.
+        """
+        pattern = os.path.join(
+            glob.escape(run_dir),
+            "generated_best_outputs_valset",
+            "task_*",
+            f"iter_{self.i + 1}_prog_{program_idx}.json",
+        )
+        for path in glob.glob(pattern):
+            os.remove(path)
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.dirname(path))  # only when this add made the task dir
 
     def _append_new_program(
         self,

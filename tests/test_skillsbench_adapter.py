@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -16,8 +17,8 @@ def _value_after(command, flag):
     return [command[i + 1] for i, item in enumerate(command) if item == flag]
 
 
-def _write_rollout(job_dir: Path, task_id: str, reward, tests=(), error=None):
-    rollout = job_dir / f"{task_id}__abc123"
+def _write_rollout(job_dir: Path, task_id: str, reward, tests=(), error=None, suffix="abc123"):
+    rollout = job_dir / f"{task_id}__{suffix}"
     (rollout / "verifier").mkdir(parents=True)
     (rollout / "agent").mkdir()
     result = {
@@ -88,6 +89,23 @@ def test_scores_follow_batch_order_and_unscored_tasks_count_as_zero(tmp_path):
     assert result.outputs[0]["error"] == "agent timed out"
     assert result.trajectories is None
     assert result.num_metric_calls == 3
+
+
+def test_retried_task_scores_the_newest_attempt(tmp_path):
+    def run_with_retry(command):
+        job_dir = tmp_path / _value_after(command, "--job-name")[0]
+        _write_rollout(job_dir, "a", reward=1.0, suffix="final")
+        _write_rollout(job_dir, "a", reward=0.0, error="sandbox lost", suffix="retried")
+        older = job_dir / "a__retried" / "result.json"
+        os.utime(older, (1_000_000, 1_000_000))
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    config = SkillsBenchConfig(agent="claude", model="claude-sonnet-5-5", jobs_dir=tmp_path)
+    adapter = SkillsBenchAdapter(config, runner=run_with_retry)
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+
+    assert result.scores == [1.0]
+    assert result.outputs[0]["error"] is None
 
 
 def test_missing_result_raises_with_bench_output(tmp_path):

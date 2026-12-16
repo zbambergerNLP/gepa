@@ -25,6 +25,9 @@ that name, the task's copy is used. Otherwise the first task (in sorted order)
 that has the skill supplies it. Unknown names are ignored and reported.
 
 The skill files stay fixed. GEPA changes only which skills load and in which order.
+Like BenchFlow's own with-skill run, `/skills` also gets the files next to the
+skill folders in each source task (for example a `reference.md`). When two
+source tasks have a file of the same name, the first in skill order wins.
 
 Limit: BenchFlow also links the mounted skills into the agent's own skill
 folders (for OpenHands, `~/.agents/skills` and the workspace `.agents/skills`).

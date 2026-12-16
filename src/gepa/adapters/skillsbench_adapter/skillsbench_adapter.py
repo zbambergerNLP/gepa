@@ -373,7 +373,8 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
             outputs=outputs,
             scores=scores,
             trajectories=trajectories if capture_traces else None,
-            num_metric_calls=len(task_ids),
+            # A repeated task id runs once, so count each task once.
+            num_metric_calls=len(set(task_ids)),
         )
 
     def _run_group(self, group: _Group, instruction: str) -> dict[str, Path]:
@@ -385,6 +386,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                     shutil.copytree(skill.path, skills_dir / skill.name)
                 # BenchFlow's own with-skill mode mounts the whole bundled folder, so also copy the
                 # files next to the skills (for example a shared reference.md) from each source task.
+                # When two source tasks have a file of the same name, the first in skill order wins.
                 for root in dict.fromkeys(skill.path.parent for skill in group.skills):
                     for item in sorted(root.iterdir()):
                         target = skills_dir / item.name
@@ -520,7 +522,8 @@ def _read_description(skill_md: Path) -> str:
     """Read the ``description`` field of a SKILL.md YAML frontmatter block.
 
     Handles plain, single-quoted and double-quoted values (also when they
-    continue on indented lines), and folded (``>``) and literal (``|``) blocks. Line breaks become spaces, because the listing joins them.
+    continue on indented lines), and folded (``>``) and literal (``|``)
+    blocks. Line breaks become spaces, because the listing joins them.
     """
     lines = skill_md.read_text(errors="replace").splitlines()
     if not lines or lines[0].strip() != "---":

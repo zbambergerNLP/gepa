@@ -36,7 +36,7 @@ def _make_skillsbench(root: Path) -> str:
         for name, description in skills.items():
             (skills_dir / name).mkdir()
             (skills_dir / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\nBody.\n")
-        (skills_dir / "README.md").write_text("Not a skill.")
+        (skills_dir / "README.md").write_text(f"Not a skill, from {task_id}.")
     git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     subprocess.run([*git, "add", "."], check=True)
@@ -78,6 +78,7 @@ class FakeBench:
         self.commands = []
         self.mounted = {}
         self.files = {}
+        self.readme = {}
 
     def __call__(self, command):
         self.commands.append(command)
@@ -88,6 +89,7 @@ class FakeBench:
                     p.parent.name: p.read_text() for p in sorted(Path(skills_dir).glob("*/SKILL.md"))
                 }
                 self.files[task_id] = sorted(p.name for p in Path(skills_dir).iterdir())
+                self.readme[task_id] = (Path(skills_dir) / "README.md").read_text()
         for task_id in _value_after(command, "--include"):
             if task_id in self.rollouts:
                 _write_rollout(job_dir, task_id, **self.rollouts[task_id])
@@ -129,6 +131,7 @@ def test_instruction_only_candidate_keeps_each_task_skills(tmp_path, skillsbench
     assert "Alpha from b." in bench.mounted["b"]["alpha"]
     # Like BenchFlow's own with-skill mode, files next to the skills are mounted too.
     assert bench.files["a"] == ["README.md", "alpha", "beta"]
+    assert bench.readme["a"] == "Not a skill, from a."
 
     no_skills = bench.command_for("c")
     assert _value_after(no_skills, "--skill-mode") == ["no-skill"]
@@ -149,6 +152,8 @@ def test_skill_order_unknown_names_and_task_copy_resolution(tmp_path, skillsbenc
     assert "Alpha from b." in bench.mounted["b"]["alpha"]
     (extra,) = _value_after(bench.command_for("a"), "--extra-instruction")
     assert extra.index("- gamma") < extra.index("- alpha")
+    # Both source tasks have a README.md; the first source in skill order wins.
+    assert bench.readme["a"] == "Not a skill, from b."
 
 
 def test_task_without_its_own_copy_gets_the_first_task_copy(tmp_path, skillsbench):
@@ -261,7 +266,8 @@ def test_scores_follow_batch_order_and_unscored_tasks_count_as_zero(tmp_path, sk
     assert result.outputs[0]["error"] == "agent timed out"
     assert result.outputs[0]["elapsed_seconds"] == 42.5
     assert result.trajectories is None
-    assert result.num_metric_calls == 3
+    # The repeated task runs once, so it uses the budget once.
+    assert result.num_metric_calls == 2
 
 
 def test_retried_task_scores_the_newest_attempt(tmp_path, skillsbench):

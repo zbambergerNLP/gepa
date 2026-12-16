@@ -121,7 +121,9 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
 
 def main(argv: list[str] | None = None) -> int:
     """Route the entrypoint into the shared runner."""
-    return run_cli(benchmark_name="skillsbench", build_benchmark=build_benchmark, add_arguments=add_arguments, argv=argv)
+    return run_cli(
+        benchmark_name="skillsbench", build_benchmark=build_benchmark, add_arguments=add_arguments, argv=argv
+    )
 
 
 if __name__ == "__main__":

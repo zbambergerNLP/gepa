@@ -1,11 +1,14 @@
+import random
 from dataclasses import replace
 
 import pytest
 
 from examples.common.benchmark_runner import build_parser, resolve_models, validate_definition
+from examples.common.react_v2 import build_react_v2_strategy
 from examples.skillsbench import main as skillsbench
 from gepa.adapters.skillsbench_adapter import SkillsBenchAdapter
 from gepa.core.adapter import EvaluationBatch
+from gepa.strategies.forest_constants import BROAD_EDIT_TOOL_SET
 from tests.test_skillsbench_adapter import FakeBench, _make_skillsbench, _value_after
 
 
@@ -118,3 +121,22 @@ def test_summary_reports_mean_over_repetitions(harness):
     assert summary["repetitions"] == 2
     with pytest.raises(ValueError, match="reordered"):
         definition.adapter.summarize_evaluation(records, [EvaluationBatch(outputs=ids[::-1] + [{}], scores=[1.0])])
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_forest_strategy_accepts_the_seed_with_its_skill_list(harness, level):
+    build, _ = harness
+    definition = build()
+    strategy, _ = build_react_v2_strategy(
+        reflection_model="openai/gpt-5-mini",
+        task_model=definition.runtime["agent_model"] or "openai/gpt-5-mini",
+        lm_kwargs={},
+        level=level,
+        edit_tool_set=BROAD_EDIT_TOOL_SET,
+        template_family="auto",
+        component_kinds=definition.component_kinds,
+        templates=definition.templates,
+        rng=random.Random(0),
+    )
+    strategy.validate_candidate(definition.seed_candidate)
+    strategy.validate_candidate({**definition.seed_candidate, "skills": "- gamma\n- alpha"})

@@ -15,10 +15,16 @@ GEPA edits two components:
 
 Skill loading follows the pattern of Codex and Claude Code. The agent sees a
 listing of `- name: description (/skills/<name>/SKILL.md)` lines, in list
-order, under a fixed character budget (8,000 by default). Each description is
-cut to 1,024 characters. The skill folders are mounted at `/skills`, and the
+order, within a character budget (8,000 by default). Each description is cut
+to 1,024 characters. When the budget is too small, a skill is listed by name
+only, and then a note says how many skills are not listed. The skill folders are mounted at `/skills`, and the
 agent reads a `SKILL.md` file only when it needs it. The skill files stay
-fixed; GEPA changes only which skills load and in which order.
+fixed; GEPA changes only which skills load and in which order. A skill from
+another task is labeled `name (from task)` in the results.
+
+BenchFlow also links the skills into the agent's own skill folders. An agent
+that reads those folders can show a second skill listing that GEPA does not
+control.
 
 The seed is the instruction in `benchmark_settings.py` and the skill list
 `@task`, which is the SkillsBench "with skills" condition.
@@ -58,6 +64,8 @@ uv run python -m examples.skillsbench.main --mode optimize --allow-api-calls --m
 
 `--max-workers` sets the trials in one BenchFlow job. `--parallel-jobs` sets
 how many jobs run at the same time. Each distinct skill set runs as its own job.
+With `@task`, every task has its own skill set and runs as its own job, so
+`--parallel-jobs` sets the parallelism and `--max-workers` has almost no effect.
 
 ## Metric
 

@@ -12,6 +12,7 @@ from gepa.adapters.skillsbench_adapter import (
 )
 from gepa.adapters.skillsbench_adapter.skillsbench_adapter import (
     Skill,
+    _read_description,
     parse_skill_list,
     render_skill_listing,
 )
@@ -137,13 +138,34 @@ def test_skill_order_unknown_names_and_task_copy_resolution(tmp_path, skillsbenc
     result = adapter.evaluate([{"task_id": "a"}, {"task_id": "b"}], candidate)
 
     # Task "a" gets gamma from "b" and its own alpha; "b" gets its own copies.
-    assert [o["skills"] for o in result.outputs] == [["gamma", "alpha"], ["gamma", "alpha"]]
+    assert [o["skills"] for o in result.outputs] == [["gamma (from b)", "alpha"], ["gamma", "alpha"]]
     assert [o["unknown_skills"] for o in result.outputs] == [["nope"], ["nope"]]
     assert len(bench.commands) == 2
     assert "Alpha from a." in bench.mounted["a"]["alpha"]
     assert "Alpha from b." in bench.mounted["b"]["alpha"]
     (extra,) = _value_after(bench.command_for("a"), "--extra-instruction")
     assert extra.index("- gamma") < extra.index("- alpha")
+
+
+def test_task_without_its_own_copy_gets_the_first_task_copy(tmp_path, skillsbench):
+    adapter, bench = _adapter(tmp_path, skillsbench, {"c": {"reward": 1.0}})
+    result = adapter.evaluate([{"task_id": "c"}], {"instruction": "", "skills": "alpha"})
+
+    assert "Alpha from a." in bench.mounted["c"]["alpha"]
+    assert result.outputs[0]["skills"] == ["alpha (from a)"]
+
+
+def test_copied_skills_are_removed_after_the_run(tmp_path, skillsbench):
+    adapter, bench = _adapter(tmp_path, skillsbench, {"a": {"reward": 1.0}})
+    adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    (skills_dir,) = _value_after(bench.commands[0], "--skills-dir")
+    assert bench.mounted["a"]
+    assert not Path(skills_dir).exists()
+
+    # The copy is also removed when BenchFlow writes no result.
+    with pytest.raises(SkillsBenchExecutionError):
+        adapter.evaluate([{"task_id": "b"}], {"instruction": "x"})
+    assert list((tmp_path / "jobs").glob("*.skills")) == []
 
 
 def test_tasks_with_the_same_skills_share_one_job(tmp_path, skillsbench):
@@ -166,6 +188,8 @@ def test_empty_skill_list_runs_without_skills(tmp_path, skillsbench):
 
 def test_parse_skill_list():
     assert parse_skill_list("- a\n* b: why\n#c\n\n  @task\na\n") == ["a", "b", "@task", "a"]
+    text = "1. `c` first\n2) **d**: reason\n+ 'e'\n10. \"f\",\n-g\n- **\n"
+    assert parse_skill_list(text) == ["c", "d", "e", "f", "g"]
 
 
 def test_listing_respects_description_and_total_budgets():
@@ -174,13 +198,38 @@ def test_listing_respects_description_and_total_budgets():
     assert "- one: xxxxxxx... (/skills/one/SKILL.md)" in listing
     assert "- three (/skills/three/SKILL.md)" in listing
 
-    # Room for "one" in full and "two" by name only: "two" and every later skill lose the description.
-    budget = len(render_skill_listing(skills[:1], 10_000, 10)) + len("- two (/skills/two/SKILL.md)") + 4
-    tight = render_skill_listing(skills, budget_chars=budget, description_chars=10)
-    assert "- one: xxxxxxx..." in tight
-    assert "- two (/skills/two/SKILL.md)" in tight
-    assert "- three (/skills/three/SKILL.md)" in tight
+    # Every budget gives a listing within the budget, with the skills in order.
+    header = len(render_skill_listing(skills[:1], 10_000, 10).rsplit("\n", 1)[0])
+    for budget in range(header + 60, len(listing) + 2):
+        tight = render_skill_listing(skills, budget_chars=budget, description_chars=10)
+        assert len(tight) <= budget
+        shown = [line.split()[1].rstrip(":") for line in tight.splitlines()[2:] if "/skills/" in line]
+        assert shown == ["one", "two", "three"][: len(shown)]
+        assert ("more skill(s) are not listed" in tight) == (len(shown) < 3)
+
+    # A description goes first, then the whole line, and a note counts the skills that are left.
+    listings = [render_skill_listing(skills, budget, 10) for budget in range(header, len(listing) + 2)]
+    note = "- 2 more skill(s) are not listed. List /skills to see them."
+    assert any("- one: xxxxxxx..." in text and note in text for text in listings)
+    assert any("- one (/skills/one/SKILL.md)" in text and note in text for text in listings)
     assert render_skill_listing([], 100, 10) == ""
+
+
+@pytest.mark.parametrize(
+    ("frontmatter", "expected"),
+    [
+        ("description: Plain text.", "Plain text."),
+        ("description: >\n  Folded text\n  on two lines.\nname: x", "Folded text on two lines."),
+        ("description: |-\n  Literal text.\n\n  Second part.", "Literal text. Second part."),
+        ("description: Plain text\n  that continues.\nlicense: MIT", "Plain text that continues."),
+        ("description: 'It''s quoted.'", "It's quoted."),
+        ("name: x", ""),
+    ],
+)
+def test_read_description(tmp_path, frontmatter, expected):
+    skill_md = tmp_path / "SKILL.md"
+    skill_md.write_text(f"---\n{frontmatter}\n---\ndescription: not frontmatter\n")
+    assert _read_description(skill_md) == expected
 
 
 def test_checkout_must_match_the_pinned_commit(tmp_path, skillsbench):
@@ -269,7 +318,7 @@ def test_reflective_dataset_reports_failed_tests_trace_and_skills(tmp_path, skil
 
     (skills_record,) = dataset["skills"]
     assert skills_record["Inputs"]["task_skills"] == ["alpha", "beta"]
-    assert skills_record["Inputs"]["library_skills"] == "alpha, beta, gamma"
+    assert skills_record["Inputs"]["library_skills"] == "alpha (from a), beta, gamma"
 
 
 def test_reflective_dataset_requires_traces(tmp_path, skillsbench):

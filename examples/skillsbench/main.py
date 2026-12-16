@@ -102,7 +102,8 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
             "agent": args.agent,
             "agent_model": None if oracle else models.solver_model,
             "sandbox": args.sandbox,
-            "trials_per_job": args.max_workers,
+            # Upper bound: each distinct skill set is its own job, so with @task every job has one trial.
+            "max_trials_per_job": args.max_workers,
             "parallel_jobs": args.parallel_jobs,
             "max_cost_usd_per_job": args.max_cost_usd,
             "skills_budget_chars": args.skills_budget_chars,

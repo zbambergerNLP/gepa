@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import subprocess
 import uuid
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -86,11 +88,16 @@ def _run_subprocess(command: list[str]) -> subprocess.CompletedProcess:
 
 @dataclass(frozen=True)
 class Skill:
-    """One skill folder: its name, its frontmatter description and its folder on the host."""
+    """One skill folder: its name, its frontmatter description, its folder on the host and its task."""
 
     name: str
     description: str
     path: Path
+    task: str = ""
+
+    def label(self, task_id: str) -> str:
+        """Name the skill for reports, with its source task when it comes from another task."""
+        return self.name if self.task in ("", task_id) else f"{self.name} (from {self.task})"
 
 
 class SkillLibrary:
@@ -109,7 +116,7 @@ class SkillLibrary:
             skills_dir = task_dir / "environment" / "skills"
             if skills_dir.is_dir():
                 for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
-                    skill = Skill(skill_md.parent.name, _read_description(skill_md), skill_md.parent)
+                    skill = Skill(skill_md.parent.name, _read_description(skill_md), skill_md.parent, task_dir.name)
                     own[skill.name] = skill
                     self.skills.setdefault(skill.name, skill)
             self.task_skills[task_dir.name] = own
@@ -141,18 +148,31 @@ class SkillLibrary:
         return skills, unknown
 
 
+_LIST_MARKER = re.compile(r"^(?:[-*+]|\d+[.)])\s*")
+_NAME_PUNCTUATION = "`*\"':,"
+
+
 def parse_skill_list(text: str) -> list[str]:
     """Read skill names from the ``skills`` component, one per line.
 
-    Blank lines and lines that start with ``#`` are ignored. A leading ``-`` or
-    ``*`` bullet is allowed. Text after the first word of a line is a comment.
+    Blank lines and lines that start with ``#`` are ignored. A leading bullet
+    (``-``, ``*`` or ``+``) or number (``1.`` or ``1)``) is allowed. Backticks,
+    bold marks, quotes and a trailing colon or comma around the name are
+    removed. Text after the first word of a line is a comment.
     """
     names = []
     for line in text.splitlines():
-        entry = line.strip().lstrip("-*").strip()
-        if entry and not entry.startswith("#"):
-            names.append(entry.split()[0].rstrip(":,"))
+        entry = _LIST_MARKER.sub("", line.strip(), count=1).strip()
+        if not entry or entry.startswith("#"):
+            continue
+        name = entry.split()[0].strip(_NAME_PUNCTUATION)
+        if name:
+            names.append(name)
     return names
+
+
+def _more_skills_note(count: int) -> str:
+    return f"- {count} more skill(s) are not listed. List {SKILLS_SANDBOX_DIR} to see them."
 
 
 def render_skill_listing(skills: Sequence[Skill], budget_chars: int, description_chars: int) -> str:
@@ -161,6 +181,9 @@ def render_skill_listing(skills: Sequence[Skill], budget_chars: int, description
     The format follows Claude Code and Codex: one line per skill with its name
     and description. Each description is cut to ``description_chars``. When a
     line would pass ``budget_chars``, the skill is listed by name and path only.
+    When that line does not fit either, the listing ends with a note that says
+    how many skills are not listed. The listing stays within ``budget_chars``
+    unless the budget is smaller than the header and that note.
     """
     if not skills:
         return ""
@@ -170,14 +193,20 @@ def render_skill_listing(skills: Sequence[Skill], budget_chars: int, description
         "with a SKILL.md file. Read the SKILL.md of a skill before you use it.",
     ]
     used = sum(len(line) + 1 for line in lines)
-    for skill in skills:
+    for index, skill in enumerate(skills):
         path = f"{SKILLS_SANDBOX_DIR}/{skill.name}/SKILL.md"
         description = " ".join(skill.description.split())
         if len(description) > description_chars:
             description = description[: max(description_chars - 3, 0)].rstrip() + "..."
-        line = f"- {skill.name}: {description} ({path})" if description else f"- {skill.name} ({path})"
-        if used + len(line) + 1 > budget_chars:
-            line = f"- {skill.name} ({path})"
+        short = f"- {skill.name} ({path})"
+        full = f"- {skill.name}: {description} ({path})" if description else short
+        # Keep room for the note about the skills after this one.
+        rest = len(skills) - index - 1
+        reserve = len(_more_skills_note(rest)) + 1 if rest else 0
+        line = next((c for c in (full, short) if used + len(c) + 1 + reserve <= budget_chars), None)
+        if line is None:
+            lines.append(_more_skills_note(len(skills) - index))
+            break
         lines.append(line)
         used += len(line) + 1
     return "\n".join(lines)
@@ -200,8 +229,9 @@ class SkillsBenchConfig:
         source_ref: Commit that ``skillsbench_root`` must have checked out.
         bench_executable: Path or name of the BenchFlow CLI.
         max_cost_usd: Optional budget for each ``bench eval run`` call.
-        skills_budget_chars: Character budget of the skill listing in the prompt.
-            The default is the Codex budget.
+        skills_budget_chars: Most characters of the skill listing in the prompt. Skills
+            that do not fit lose their description, and then their line. The
+            default is the Codex budget.
         skill_description_chars: Most characters of one skill description in the listing.
         extra_args: More arguments for ``bench eval run``.
         max_trace_chars: Character limit for the agent trace in reflection feedback.
@@ -326,7 +356,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                     "error": None if error is None else str(error),
                     "rollout_dir": str(rollout_dir),
                     "elapsed_seconds": _elapsed_seconds(result),
-                    "skills": [s.name for s in skills],
+                    "skills": [s.label(task_id) for s in skills],
                     "unknown_skills": unknown[task_id],
                 }
             )
@@ -345,18 +375,22 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
 
     def _run_group(self, group: _Group, instruction: str) -> dict[str, Path]:
         job_name = f"gepa-{uuid.uuid4().hex[:12]}"
-        skills_dir = None
-        if group.skills:
-            skills_dir = Path(self.config.jobs_dir) / f"{job_name}.skills"
-            for skill in group.skills:
-                shutil.copytree(skill.path, skills_dir / skill.name)
-        listing = render_skill_listing(
-            group.skills, self.config.skills_budget_chars, self.config.skill_description_chars
-        )
-        extra_instruction = "\n\n".join(part for part in (instruction.strip(), listing) if part)
-        completed = self._runner(self.build_command(group.task_ids, extra_instruction, job_name, skills_dir))
-        job_dir = Path(self.config.jobs_dir) / job_name
-        return {task_id: self._find_rollout(job_dir, task_id, completed) for task_id in group.task_ids}
+        skills_dir = Path(self.config.jobs_dir) / f"{job_name}.skills" if group.skills else None
+        try:
+            if skills_dir is not None:
+                for skill in group.skills:
+                    shutil.copytree(skill.path, skills_dir / skill.name)
+            listing = render_skill_listing(
+                group.skills, self.config.skills_budget_chars, self.config.skill_description_chars
+            )
+            extra_instruction = "\n\n".join(part for part in (instruction.strip(), listing) if part)
+            completed = self._runner(self.build_command(group.task_ids, extra_instruction, job_name, skills_dir))
+            job_dir = Path(self.config.jobs_dir) / job_name
+            return {task_id: self._find_rollout(job_dir, task_id, completed) for task_id in group.task_ids}
+        finally:
+            # BenchFlow uploads the copy into the sandbox, so the host copy is not needed after the run.
+            if skills_dir is not None:
+                shutil.rmtree(skills_dir, ignore_errors=True)
 
     @staticmethod
     def _find_rollout(job_dir: Path, task_id: str, completed: subprocess.CompletedProcess) -> Path:
@@ -390,7 +424,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
             "n_tool_calls": result.get("n_tool_calls"),
             "n_skill_invocations": result.get("n_skill_invocations"),
             "task_skills": sorted(self.library.task_skills[task_id]),
-            "skills": [s.name for s in skills],
+            "skills": [s.label(task_id) for s in skills],
             "unknown_skills": unknown,
         }
 
@@ -406,7 +440,12 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
             raise RuntimeError("SkillsBench reflection requires capture_traces=True")
 
         dataset: dict[str, list[dict[str, Any]]] = {}
-        library = ", ".join(sorted(self.library.skills))
+        # Name the source task of a skill name that several tasks ship with different content.
+        counts = Counter(name for own in self.library.task_skills.values() for name in own)
+        library = ", ".join(
+            name if counts[name] == 1 else f"{name} (from {skill.task})"
+            for name, skill in sorted(self.library.skills.items())
+        )
         for component in components_to_update:
             records = []
             for trajectory in eval_batch.trajectories:
@@ -464,23 +503,39 @@ def _elapsed_seconds(result: Mapping[str, Any]) -> float:
 
 
 def _read_description(skill_md: Path) -> str:
-    """Read the ``description`` field of a SKILL.md YAML frontmatter block."""
+    """Read the ``description`` field of a SKILL.md YAML frontmatter block.
+
+    Handles one-line values (plain, single-quoted or double-quoted), folded
+    (``>``) and literal (``|``) blocks, and plain values that continue on
+    indented lines. Line breaks become spaces, because the listing joins them.
+    """
     lines = skill_md.read_text(errors="replace").splitlines()
     if not lines or lines[0].strip() != "---":
         return ""
+    frontmatter = []
     for line in lines[1:]:
         if line.strip() == "---":
             break
-        if line.startswith("description:"):
-            value = line.partition(":")[2].strip()
-            if len(value) >= 2 and value[0] == value[-1] == '"':
-                try:
-                    return str(json.loads(value))
-                except json.JSONDecodeError:
-                    return value[1:-1]
-            if len(value) >= 2 and value[0] == value[-1] == "'":
-                return value[1:-1].replace("''", "'")
-            return value
+        frontmatter.append(line)
+    for index, line in enumerate(frontmatter):
+        if not line.startswith("description:"):
+            continue
+        value = line.partition(":")[2].strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            try:
+                return str(json.loads(value))
+            except json.JSONDecodeError:
+                return value[1:-1]
+        if len(value) >= 2 and value[0] == value[-1] == "'":
+            return value[1:-1].replace("''", "'")
+        continuation = []
+        for next_line in frontmatter[index + 1 :]:
+            if next_line.strip() and not next_line[:1].isspace():
+                break
+            continuation.append(next_line.strip())
+        if value[:1] in (">", "|"):
+            value = ""
+        return " ".join(part for part in (value, *continuation) if part)
     return ""
 
 

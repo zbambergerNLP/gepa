@@ -51,6 +51,8 @@ class BenchmarkDefinition:
     max_candidate_proposals: int | None = None
     optimizer_runtime: dict[str, Any] = field(default_factory=dict)
     templates: dict[str, DocumentTemplate] = field(default_factory=dict)
+    # Per-component reflection prompts for the default reflection path (vanilla, random and action conditions).
+    reflection_prompt_templates: dict[str, str] = field(default_factory=dict)
 
 
 BenchmarkBuilder = Callable[[Namespace, BenchmarkModels], BenchmarkDefinition]

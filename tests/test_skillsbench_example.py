@@ -168,11 +168,12 @@ def test_hosted_default_needs_allow_api_calls(harness, monkeypatch):
     assert not seen and not bench.commands
 
 
-def test_oracle_baseline_runs_without_allow_api_calls(harness, monkeypatch):
+@pytest.mark.parametrize("agent", ["oracle", "nop"])
+def test_oracle_baseline_runs_without_allow_api_calls(harness, monkeypatch, agent):
     build, _ = harness
     seen = _capture_stages(monkeypatch)
     argv = [arg for arg in build.argv if arg != "--allow-api-calls"]
-    assert skillsbench.main([*argv, "--agent", "oracle", "--mode", "baseline"]) == 0
+    assert skillsbench.main([*argv, "--agent", agent, "--mode", "baseline"]) == 0
     assert seen["identity"]["runtime"]["agent_model"] is None
 
 
@@ -219,15 +220,17 @@ def test_api_profile_accepts_the_skillsbench_default_pair(tmp_path, monkeypatch)
         resolve_models(args)
 
 
-def test_oracle_agent_sends_no_model(harness):
+@pytest.mark.parametrize("agent", ["oracle", "nop"])
+def test_oracle_agent_sends_no_model(harness, agent):
     build, bench = harness
-    definition = build("--agent", "oracle")
+    definition = build("--agent", agent)
     assert definition.runtime["agent_model"] is None
     adapter = definition.adapter
     record = (definition.trainset + definition.valset + definition.testset)[0]
     adapter.evaluate([record], definition.seed_candidate)
     assert "--model" not in bench.commands[0]
-    assert _value_after(bench.commands[0], "--agent") == ["oracle"]
+    assert _value_after(bench.commands[0], "--agent") == [agent]
+    assert definition.runtime["agent_env"] == {}
 
 
 def test_wrapper_checks_split_and_record_drift(harness):
@@ -325,12 +328,13 @@ def test_openhands_rejects_a_deepinfra_model_without_a_base_url(harness):
         skillsbench.build_benchmark(args, models)
 
 
-def test_oracle_needs_no_deepinfra_settings(harness, monkeypatch):
+@pytest.mark.parametrize("agent", ["oracle", "nop"])
+def test_oracle_needs_no_deepinfra_settings(harness, monkeypatch, agent):
     build, _ = harness
     monkeypatch.delenv("DEEPINFRA_API_KEY")
     monkeypatch.delenv("OPENAI_API_KEY")
     Path(".env").write_text("OPENAI_API_KEY=from-dotenv\n")
-    definition = build("--agent", "oracle", "--mode", "baseline", "--max-cost-usd", "1.5")
+    definition = build("--agent", agent, "--mode", "baseline", "--max-cost-usd", "1.5")
     assert definition.runtime["agent_model"] is None
     assert definition.runtime["max_cost_usd_per_job"] == 1.5
 
@@ -373,3 +377,13 @@ def test_deepinfra_agent_refuses_a_cost_cap(harness):
     build, _ = harness
     with pytest.raises(ValueError, match="--max-cost-usd"):
         build("--max-cost-usd", "2")
+
+
+def test_deepinfra_agent_refuses_a_dotenv_redirect(harness, tmp_path):
+    build, bench = harness
+    (tmp_path / "other.env").write_text("OPENAI_API_KEY=secret-dotenv-value\n")
+    (tmp_path / ".env").write_text("export BENCHFLOW_DOTENV_PATH=other.env\n")
+    with pytest.raises(ValueError, match="BENCHFLOW_DOTENV_PATH") as error:
+        build()
+    assert "secret-dotenv-value" not in str(error.value)
+    assert not bench.commands

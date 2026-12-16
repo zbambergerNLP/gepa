@@ -114,10 +114,13 @@ Before a DeepInfra agent run, the entrypoint stops with an error if:
 - `DEEPINFRA_API_KEY` is not set;
 - `OPENAI_API_KEY` is not equal to `DEEPINFRA_API_KEY`;
 - the `.env` file above sets `OPENAI_API_KEY`;
+- `./.env` sets `BENCHFLOW_DOTENV_PATH` and the variable is not exported.
+  BenchFlow copies `./.env` into its environment, so this would send it to a
+  second file. Export `BENCHFLOW_DOTENV_PATH` instead, or remove it from `.env`;
 - `--max-cost-usd` is set (see below).
 
-The error messages do not show the key values. The oracle agent needs none of
-these settings.
+The error messages do not show the key values. The scripted agents `oracle`
+and `nop` send no model requests and need none of these settings.
 
 You do not need `--api-base`. LiteLLM's DeepInfra provider drops `seed` by
 default, so the proposer settings allow it explicitly and the request carries

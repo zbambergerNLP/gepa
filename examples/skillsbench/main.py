@@ -36,6 +36,8 @@ from gepa.adapters.skillsbench_adapter.skillsbench_adapter import SKILLS_COMPONE
 from gepa.strategies.document_template import VerbatimPromptTemplate
 
 COMPONENT = "instruction"
+# BenchFlow's scripted agents: they run without a model and send no model requests.
+SCRIPTED_AGENTS = frozenset({"oracle", "nop"})
 DEEPINFRA_OPENAI_BASE = "https://api.deepinfra.com/v1/openai"
 # BenchFlow sends OpenHands only --model and --agent-env. OpenHands takes no ACP effort option, so the
 # reasoning effort goes through its own LLM_REASONING_EFFORT setting. BenchFlow has no deepinfra
@@ -50,7 +52,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the BenchFlow agent, sandbox and SkillsBench checkout settings."""
     parser.set_defaults(model=DEFAULT_MODEL, reflection_model=DEFAULT_MODEL)
     parser.add_argument("--skillsbench-root", type=Path, default=DEFAULT_SKILLSBENCH_ROOT)
-    parser.add_argument("--agent", default="openhands", help="BenchFlow agent, for example openhands or oracle")
+    parser.add_argument(
+        "--agent",
+        default="openhands",
+        help="BenchFlow agent, for example openhands, or oracle or nop (scripted, no model requests)",
+    )
     parser.add_argument("--sandbox", default="docker")
     parser.add_argument("--jobs-dir", type=Path, help="Defaults to RUN_DIR/benchflow")
     parser.add_argument("--bench-executable", default="bench")
@@ -88,8 +94,8 @@ def configure_models(args: argparse.Namespace, models: BenchmarkModels) -> Bench
 
 
 def model_calls(args: argparse.Namespace) -> bool:
-    """Return False for the oracle baseline: it runs the reference solutions and sends no model request."""
-    return not (args.agent == "oracle" and args.mode == "baseline")
+    """Return False for a scripted-agent baseline (oracle or nop): it sends no model request."""
+    return not (args.agent in SCRIPTED_AGENTS and args.mode == "baseline")
 
 
 def _dotenv_defines(path: Path, key: str) -> bool:
@@ -110,9 +116,11 @@ def check_deepinfra_agent(args: argparse.Namespace, models: BenchmarkModels) -> 
 
     BenchFlow has no deepinfra provider. Only OpenHands reads the DeepInfra base URL from the agent
     environment, and BenchFlow authenticates the agent with OPENAI_API_KEY, which it reads from
-    ./.env (or BENCHFLOW_DOTENV_PATH) before the process environment. No key value is put in a message.
+    ./.env (or BENCHFLOW_DOTENV_PATH) before the process environment. BenchFlow also copies ./.env into
+    its environment, so a BENCHFLOW_DOTENV_PATH set in ./.env redirects it to a second file; only an
+    exported BENCHFLOW_DOTENV_PATH is accepted. No key value is put in a message.
     """
-    if args.agent == "oracle" or not models.solver_model.startswith("deepinfra/"):
+    if args.agent in SCRIPTED_AGENTS or not models.solver_model.startswith("deepinfra/"):
         return
     if args.agent != "openhands" or models.solver_model not in OPENHANDS_AGENT_ENV:
         raise ValueError(
@@ -132,7 +140,13 @@ def check_deepinfra_agent(args: argparse.Namespace, models: BenchmarkModels) -> 
             "OPENAI_API_KEY must equal DEEPINFRA_API_KEY: BenchFlow sends the agent requests to DeepInfra "
             "with OPENAI_API_KEY"
         )
-    dotenv = Path(os.environ.get("BENCHFLOW_DOTENV_PATH") or ".env")
+    exported_path = os.environ.get("BENCHFLOW_DOTENV_PATH")
+    if not exported_path and _dotenv_defines(Path(".env"), "BENCHFLOW_DOTENV_PATH"):
+        raise ValueError(
+            ".env sets BENCHFLOW_DOTENV_PATH, which points BenchFlow at a file this check does not read; "
+            "export BENCHFLOW_DOTENV_PATH instead or remove it from .env"
+        )
+    dotenv = Path(exported_path or ".env")
     if _dotenv_defines(dotenv, "OPENAI_API_KEY"):
         raise ValueError(
             f"{dotenv} sets OPENAI_API_KEY, and BenchFlow reads it before the exported key; remove it from that file"
@@ -144,12 +158,12 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
     if args.parallel_jobs < 1 or args.skills_budget_chars < 1:
         raise ValueError("--parallel-jobs and --skills-budget-chars must be positive")
     check_deepinfra_agent(args, models)
-    oracle = args.agent == "oracle"
-    env = {} if oracle else agent_env(args, models)
+    scripted = args.agent in SCRIPTED_AGENTS
+    env = {} if scripted else agent_env(args, models)
     adapter = SkillsBenchAdapter(
         SkillsBenchConfig(
             agent=args.agent,
-            model=None if oracle else bench_model(models.solver_model),
+            model=None if scripted else bench_model(models.solver_model),
             jobs_dir=args.jobs_dir or args.run_dir / "benchflow",
             skillsbench_root=args.skillsbench_root,
             sandbox=args.sandbox,
@@ -189,10 +203,10 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
         runtime={
             "harness": HARNESS_VERSION,
             "agent": args.agent,
-            "agent_model": None if oracle else models.solver_model,
-            "bench_model": None if oracle else bench_model(models.solver_model),
+            "agent_model": None if scripted else models.solver_model,
+            "bench_model": None if scripted else bench_model(models.solver_model),
             "agent_env": env,
-            "agent_sampling": None if oracle else AGENT_SAMPLING,
+            "agent_sampling": None if scripted else AGENT_SAMPLING,
             "sandbox": args.sandbox,
             # Upper bound: each distinct skill set is its own job, so with @task every job has one trial.
             "max_trials_per_job": args.max_workers,

@@ -103,6 +103,22 @@ Warning: BenchFlow sends the agent requests with the value of
 does not pass an exported `LLM_API_KEY` or `LLM_BASE_URL` to the agent, so do
 not use them. The entrypoint sets the base URL itself.
 
+Warning: BenchFlow reads `./.env` (or the file that `BENCHFLOW_DOTENV_PATH`
+names) before the exported variables. If that file sets `OPENAI_API_KEY`, its
+value replaces the exported key. Remove `OPENAI_API_KEY` from that file.
+
+Before a DeepInfra agent run, the entrypoint stops with an error if:
+
+- the agent is not `openhands`, because BenchFlow sends other agents on the
+  `openai/` route to api.openai.com;
+- `DEEPINFRA_API_KEY` is not set;
+- `OPENAI_API_KEY` is not equal to `DEEPINFRA_API_KEY`;
+- the `.env` file above sets `OPENAI_API_KEY`;
+- `--max-cost-usd` is set (see below).
+
+The error messages do not show the key values. The oracle agent needs none of
+these settings.
+
 You do not need `--api-base`. LiteLLM's DeepInfra provider drops `seed` by
 default, so the proposer settings allow it explicitly and the request carries
 seed 0.
@@ -111,7 +127,7 @@ LiteLLM has no price for this model. The shared runner registers the DeepInfra
 price ($0.20 per 1M input tokens, $0.03 per 1M cached input tokens, $0.60 per
 1M output tokens), so the proposer cost is not 0.0.
 
-Do not use `--max-cost-usd` with this model. BenchFlow does not know the agent
+The entrypoint refuses `--max-cost-usd` with this model. BenchFlow does not know the agent
 cost on this route, and an unknown cost stops new rollouts after the first
 rollout. Run without a cost cap, or give BenchFlow `--token-budget` through
 `SkillsBenchConfig.extra_args` (the entrypoint has no flag for it).

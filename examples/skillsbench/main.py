@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -90,10 +92,58 @@ def model_calls(args: argparse.Namespace) -> bool:
     return not (args.agent == "oracle" and args.mode == "baseline")
 
 
+def _dotenv_defines(path: Path, key: str) -> bool:
+    """Return True when a .env file assigns ``key``, read the way a plain KEY=VALUE reader does."""
+    if not path.is_file():
+        return False
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" in line and not line.startswith("#") and line.split("=", 1)[0].strip() == key:
+            return True
+    return False
+
+
+def check_deepinfra_agent(args: argparse.Namespace, models: BenchmarkModels) -> None:
+    """Refuse an agent run that BenchFlow would not send to DeepInfra with the DeepInfra key.
+
+    BenchFlow has no deepinfra provider. Only OpenHands reads the DeepInfra base URL from the agent
+    environment, and BenchFlow authenticates the agent with OPENAI_API_KEY, which it reads from
+    ./.env (or BENCHFLOW_DOTENV_PATH) before the process environment. No key value is put in a message.
+    """
+    if args.agent == "oracle" or not models.solver_model.startswith("deepinfra/"):
+        return
+    if args.agent != "openhands" or models.solver_model not in OPENHANDS_AGENT_ENV:
+        raise ValueError(
+            f"BenchFlow sends {models.solver_model} to DeepInfra only with --agent openhands and a model in "
+            f"{sorted(OPENHANDS_AGENT_ENV)}; other agents or models would go to api.openai.com"
+        )
+    if args.max_cost_usd is not None:
+        raise ValueError(
+            "--max-cost-usd does not work with a DeepInfra agent: BenchFlow has no price for it and stops "
+            "after the first rollout"
+        )
+    deepinfra_key = os.environ.get("DEEPINFRA_API_KEY")
+    if not deepinfra_key:
+        raise ValueError("DEEPINFRA_API_KEY must be set for a DeepInfra agent")
+    if not hmac.compare_digest(os.environ.get("OPENAI_API_KEY", "").encode(), deepinfra_key.encode()):
+        raise ValueError(
+            "OPENAI_API_KEY must equal DEEPINFRA_API_KEY: BenchFlow sends the agent requests to DeepInfra "
+            "with OPENAI_API_KEY"
+        )
+    dotenv = Path(os.environ.get("BENCHFLOW_DOTENV_PATH") or ".env")
+    if _dotenv_defines(dotenv, "OPENAI_API_KEY"):
+        raise ValueError(
+            f"{dotenv} sets OPENAI_API_KEY, and BenchFlow reads it before the exported key; remove it from that file"
+        )
+
+
 def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> BenchmarkDefinition:
     """Bind the pinned task list, the BenchFlow harness and both editable components."""
     if args.parallel_jobs < 1 or args.skills_budget_chars < 1:
         raise ValueError("--parallel-jobs and --skills-budget-chars must be positive")
+    check_deepinfra_agent(args, models)
     oracle = args.agent == "oracle"
     env = {} if oracle else agent_env(args, models)
     adapter = SkillsBenchAdapter(

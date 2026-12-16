@@ -1,6 +1,7 @@
 import importlib
 import random
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -24,6 +25,11 @@ AGENT_ENV_1214 = {"LLM_BASE_URL": "https://api.deepinfra.com/v1/openai", "LLM_RE
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
+    # BenchFlow sends the agent requests to DeepInfra with OPENAI_API_KEY, so both hold the same test key.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BENCHFLOW_DOTENV_PATH", raising=False)
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "test-deepinfra-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-deepinfra-key")
     root = tmp_path / "skillsbench"
     head = _make_skillsbench(root)
     for task_id in "abcde":
@@ -300,3 +306,70 @@ def test_bench_model_maps_only_deepinfra_routes():
     assert skillsbench.bench_model(DEEPSEEK_V4_1_FLASH_1214_MODEL) == BENCH_1214_MODEL
     assert skillsbench.bench_model(QWEN3_8_27B_MODEL) == QWEN3_8_27B_MODEL
     assert skillsbench.bench_model("openai/gpt-5-mini") == "openai/gpt-5-mini"
+
+
+@pytest.mark.parametrize("agent", ["codex-acp", "opencode", "claude-agent-acp", "pi-acp"])
+def test_deepinfra_agent_must_be_openhands(harness, agent):
+    build, bench = harness
+    with pytest.raises(ValueError, match="only with --agent openhands"):
+        build("--agent", agent)
+    assert not bench.commands
+
+
+def test_openhands_rejects_a_deepinfra_model_without_a_base_url(harness):
+    build, _ = harness
+    args = build_parser("skillsbench", skillsbench.add_arguments).parse_args(build.argv)
+    # The shared pair check rejects this model first; this guard stops it too if that check changes.
+    models = replace(resolve_models(args), solver_model="deepinfra/x/y")
+    with pytest.raises(ValueError, match="only with --agent openhands"):
+        skillsbench.build_benchmark(args, models)
+
+
+def test_oracle_needs_no_deepinfra_settings(harness, monkeypatch):
+    build, _ = harness
+    monkeypatch.delenv("DEEPINFRA_API_KEY")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    Path(".env").write_text("OPENAI_API_KEY=from-dotenv\n")
+    definition = build("--agent", "oracle", "--mode", "baseline", "--max-cost-usd", "1.5")
+    assert definition.runtime["agent_model"] is None
+    assert definition.runtime["max_cost_usd_per_job"] == 1.5
+
+
+def test_deepinfra_agent_refuses_a_different_openai_key(harness, monkeypatch):
+    build, _ = harness
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "secret-deepinfra-value")
+    monkeypatch.setenv("OPENAI_API_KEY", "secret-openai-value")
+    with pytest.raises(ValueError, match="must equal DEEPINFRA_API_KEY") as error:
+        build()
+    assert "secret-deepinfra-value" not in str(error.value)
+    assert "secret-openai-value" not in str(error.value)
+
+
+def test_deepinfra_agent_needs_the_deepinfra_key(harness, monkeypatch):
+    build, _ = harness
+    monkeypatch.delenv("DEEPINFRA_API_KEY")
+    with pytest.raises(ValueError, match="DEEPINFRA_API_KEY must be set"):
+        build()
+
+
+def test_deepinfra_agent_accepts_equal_keys(harness):
+    build, _ = harness
+    assert build().runtime["bench_model"] == BENCH_1214_MODEL
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_deepinfra_agent_refuses_a_dotenv_openai_key(harness, monkeypatch, tmp_path, named):
+    build, _ = harness
+    dotenv = tmp_path / ("custom.env" if named else ".env")
+    dotenv.write_text("# comment\nexport OPENAI_API_KEY=secret-dotenv-value\n")
+    if named:
+        monkeypatch.setenv("BENCHFLOW_DOTENV_PATH", str(dotenv))
+    with pytest.raises(ValueError, match="sets OPENAI_API_KEY") as error:
+        build()
+    assert "secret-dotenv-value" not in str(error.value)
+
+
+def test_deepinfra_agent_refuses_a_cost_cap(harness):
+    build, _ = harness
+    with pytest.raises(ValueError, match="--max-cost-usd"):
+        build("--max-cost-usd", "2")

@@ -46,12 +46,98 @@ SkillsBench has no official split. The entrypoint sorts the 87 task IDs by
 SHA-256 of `0:<task_id>` and cuts them 60/20/20: 52 train, 17 validation and
 18 test tasks. The policy name is `sha256-v1-task-id-60-20-20`.
 
+## Model
+
+SkillsBench uses one model for the agent and the proposer. The default is
+`deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214`, the
+[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+model served by DeepInfra. DeepInfra serves its own copy (listed as fp8) and
+does not publish the checkpoint revision, so the run records the revision as
+provider-managed. The Hugging Face head at integration time was
+`1589ebaad349c28fa53ee02584ff0b48c1728522`. We cannot verify that DeepInfra
+serves that revision.
+
+The two roles get different settings:
+
+- The OpenHands agent gets the model and reasoning effort `high`. BenchFlow
+  has no DeepInfra provider, so the entrypoint gives BenchFlow
+  `--model openai/deepseek-ai/DeepSeek-V4.1-Flash-1214` and
+  `--agent-env LLM_BASE_URL=https://api.deepinfra.com/v1/openai`. The agent
+  then calls DeepInfra's OpenAI-compatible API. The effort goes through
+  `--agent-env LLM_REASONING_EFFORT=high`, because OpenHands takes no
+  BenchFlow effort option. OpenHands sends it as a top-level
+  `reasoning_effort: "high"` field. No live call verified how DeepInfra
+  handles it. The agent does not get a temperature, top-p, seed or output
+  limit, so the provider defaults apply. The run identity records an empty
+  solver `kwargs`, the BenchFlow model ID in `runtime.bench_model` and the
+  agent environment in `runtime.agent_env`.
+- The proposer gets the full DeepSeek-V4.1-Flash settings: temperature 1.0,
+  top-p 0.95, `max_tokens` 131072 and seed 0. Thinking on and reasoning
+  effort 75 are requested through `chat_template_kwargs`. No live call
+  verified how DeepInfra handles them. The proposer gets no
+  `thinking_token_budget`, because DeepInfra's chat API has no such field.
+
+This default applies to SkillsBench only. The other benchmarks keep
+Qwen3.8-27B and the older DeepSeek-V4.1-Flash on local vLLM. To use that pair
+here, give `--model hosted_vllm/Qwen/Qwen3.8-27B` and
+`--reflection-model hosted_vllm/deepseek-ai/DeepSeek-V4.1-Flash` with `--api-base`.
+
 ## Run
 
 Install BenchFlow 0.10.5 so that `bench` is on the `PATH`, and start Docker.
-The OpenHands agent reads `LLM_MODEL`, `LLM_API_KEY` and `LLM_BASE_URL`.
 
-A free check with the reference solutions (no model calls):
+The two roles read the DeepInfra key from different variables:
+
+- The proposer uses LiteLLM's DeepInfra provider, which reads
+  `DEEPINFRA_API_KEY`.
+- BenchFlow sends the agent traffic on its `openai/` route, which reads
+  `OPENAI_API_KEY`. Give BenchFlow the DeepInfra key in that variable.
+
+```bash
+export DEEPINFRA_API_KEY=...
+OPENAI_API_KEY="$DEEPINFRA_API_KEY" uv run python -m examples.skillsbench.main ...
+```
+
+Warning: BenchFlow sends the agent requests with the value of
+`OPENAI_API_KEY`. Set it to the DeepInfra key, not an OpenAI key. BenchFlow
+does not pass an exported `LLM_API_KEY` or `LLM_BASE_URL` to the agent, so do
+not use them. The entrypoint sets the base URL itself.
+
+Warning: BenchFlow reads `./.env` (or the file that `BENCHFLOW_DOTENV_PATH`
+names) before the exported variables. If that file sets `OPENAI_API_KEY`, its
+value replaces the exported key. Remove `OPENAI_API_KEY` from that file.
+
+Before a DeepInfra agent run, the entrypoint stops with an error if:
+
+- the agent is not `openhands`, because BenchFlow sends other agents on the
+  `openai/` route to api.openai.com;
+- `DEEPINFRA_API_KEY` is not set;
+- `OPENAI_API_KEY` is not equal to `DEEPINFRA_API_KEY`;
+- the `.env` file above sets `OPENAI_API_KEY`;
+- `./.env` sets `BENCHFLOW_DOTENV_PATH` and the variable is not exported.
+  BenchFlow copies `./.env` into its environment, so this would send it to a
+  second file. Export `BENCHFLOW_DOTENV_PATH` instead, or remove it from `.env`;
+- `--max-cost-usd` is set (see below).
+
+The error messages do not show the key values. The scripted agents `oracle`
+and `nop` send no model requests and need none of these settings.
+
+You do not need `--api-base`. LiteLLM's DeepInfra provider drops `seed` by
+default, so the proposer settings allow it explicitly and the request carries
+seed 0.
+
+LiteLLM has no price for this model. The shared runner registers the DeepInfra
+price ($0.20 per 1M input tokens, $0.03 per 1M cached input tokens, $0.60 per
+1M output tokens), so the proposer cost is not 0.0.
+
+The entrypoint refuses `--max-cost-usd` with this model. BenchFlow does not know the agent
+cost on this route, and an unknown cost stops new rollouts after the first
+rollout. Run without a cost cap, or give BenchFlow `--token-budget` through
+`SkillsBenchConfig.extra_args` (the entrypoint has no flag for it).
+
+Every run that calls the hosted model needs `--allow-api-calls`. Without the
+flag, the run stops before it sends a request. The only exception is the free
+check with the reference solutions, which sends no model request:
 
 ```bash
 uv run python -m examples.skillsbench.main --mode baseline --agent oracle --test-limit 2
@@ -60,7 +146,7 @@ uv run python -m examples.skillsbench.main --mode baseline --agent oracle --test
 An optimization run (this calls paid models):
 
 ```bash
-uv run python -m examples.skillsbench.main --mode optimize --allow-api-calls --module-selector round_robin
+OPENAI_API_KEY="$DEEPINFRA_API_KEY" uv run python -m examples.skillsbench.main --mode optimize --allow-api-calls --module-selector round_robin
 ```
 
 `--max-workers` sets the trials in one BenchFlow job. `--parallel-jobs` sets

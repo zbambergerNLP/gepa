@@ -40,6 +40,7 @@ from examples.common.experiment_models import (
     DEFAULT_PROPOSER_MODEL,
     DEFAULT_SOLVER_MODEL,
     experiment_model_version,
+    register_hosted_model_prices,
 )
 from examples.common.model_settings import resolve_benchmark_lm_kwargs, validate_benchmark_model_pair
 from examples.common.provider_retries import PROVIDER_RETRY_POLICY, provider_retry_kwargs
@@ -143,14 +144,18 @@ def build_parser(
     parser.add_argument("--wandb-project", default=None, help="Write offline W&B optimization logs")
     parser.add_argument("--wandb-entity", default=None)
     add_arguments(parser)
+    # A benchmark may set its own default pair; the API profile check compares against it.
+    parser.set_defaults(_default_models=(parser.get_default("model"), parser.get_default("reflection_model")))
     return parser
 
 
-def resolve_models(args: argparse.Namespace) -> BenchmarkModels:
+def resolve_models(args: argparse.Namespace, *, model_calls: bool = True) -> BenchmarkModels:
     """Resolve the shared model pair with independently selectable endpoints.
 
     Args:
         args: Parsed shared command-line arguments.
+        model_calls: Whether the run sends model requests. A run without them, such as a
+            reference-solution baseline, does not need --allow-api-calls for a hosted model.
 
     Returns:
         Pinned model identities and independent request dictionaries.
@@ -160,8 +165,9 @@ def resolve_models(args: argparse.Namespace) -> BenchmarkModels:
             raise ValueError(
                 "Hosted benchmark execution requires --allow-api-calls; use local_api.cli check for connection checks"
             )
+        default_models = getattr(args, "_default_models", (DEFAULT_SOLVER_MODEL, DEFAULT_PROPOSER_MODEL))
         if any((args.api_base, args.solver_api_base, args.reflection_api_base)) or (
-            args.model != DEFAULT_SOLVER_MODEL or args.reflection_model != DEFAULT_PROPOSER_MODEL
+            (args.model, args.reflection_model) != default_models
         ):
             raise ValueError("The API profile owns model and endpoint settings; do not combine model/base overrides")
         if os.environ.get("GEPA_JEV_HANDOFF_DIR"):
@@ -192,6 +198,11 @@ def resolve_models(args: argparse.Namespace) -> BenchmarkModels:
     if getattr(args, "env_file", None) is not None:
         raise ValueError("--env-file is only supported with --api-profile")
     validate_benchmark_model_pair(args.model, args.reflection_model)
+    hosted = any(not model.startswith("hosted_vllm/") for model in (args.model, args.reflection_model))
+    if hosted and model_calls and not args.allow_api_calls:
+        raise ValueError("Hosted benchmark execution requires --allow-api-calls")
+    if hosted:
+        register_hosted_model_prices()
     solver_base = args.solver_api_base or args.api_base
     proposer_base = args.reflection_api_base or args.api_base
     return BenchmarkModels(
@@ -770,6 +781,7 @@ def run_cli(
     add_arguments: Callable[[argparse.ArgumentParser], None],
     argv: list[str] | None = None,
     configure_models: Callable[[argparse.Namespace, BenchmarkModels], BenchmarkModels] | None = None,
+    model_calls: Callable[[argparse.Namespace], bool] | None = None,
 ) -> int:
     """Execute a benchmark using shared model, split and held-out conventions.
 
@@ -779,6 +791,7 @@ def run_cli(
         add_arguments: Callback adding benchmark-specific CLI flags.
         argv: Explicit arguments for tests; None reads the process arguments.
         configure_models: Optional benchmark-specific role budget configuration.
+        model_calls: Optional check of whether the parsed run sends model requests; None means it does.
 
     Returns:
         Zero after all requested stages finish and verified results are saved.
@@ -810,7 +823,7 @@ def run_cli(
                 variant_settings(args, condition)
         except ValueError as exc:
             parser.error(str(exc))
-    models = resolve_models(args)
+    models = resolve_models(args, model_calls=model_calls is None or model_calls(args))
     if configure_models is not None:
         models = configure_models(args, models)
         if getattr(args, "_api_profile", None) is None:

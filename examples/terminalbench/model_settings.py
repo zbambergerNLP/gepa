@@ -35,7 +35,8 @@ def terminalbench_model_info(model: str) -> dict[str, Any]:
     """
     validate_experiment_model_pair(model, model)
     info = experiment_model_info(model)
-    assert info is not None
+    if info is None:
+        raise ValueError(f"Terminal-Bench does not support hosted models: {model}")
     return {**info, "max_output_tokens": MAX_OUTPUT_TOKENS}
 
 

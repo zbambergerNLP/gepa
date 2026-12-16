@@ -37,6 +37,20 @@ DEEPSEEK_V4_1_FLASH_MODEL_INFO = {
     "input_cost_per_token": 0.0,
     "output_cost_per_token": 0.0,
 }
+# The 1214 checkpoint is served by DeepInfra. Any benchmark accepts it as a homogeneous hosted arm,
+# but only SkillsBench uses it by default. It is not in EXPERIMENT_MODELS, so the local vLLM
+# benchmarks keep their two-model matrix.
+DEEPSEEK_V4_1_FLASH_1214_REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+DEEPSEEK_V4_1_FLASH_1214_MODEL = f"deepinfra/{DEEPSEEK_V4_1_FLASH_1214_REPO}"
+# DeepInfra serves its own (fp8) copy and does not publish a checkpoint revision, so runs record the
+# route as provider-managed. The Hugging Face head at integration time was 1589ebaad349c28fa53ee02584ff0b48c1728522.
+# LiteLLM has no price for this route, so its cost would read as 0.0. DeepInfra
+# price: $0.20 per 1M input, $0.03 per 1M cached input and $0.60 per 1M output tokens.
+DEEPSEEK_V4_1_FLASH_1214_PRICE = {
+    "input_cost_per_token": 0.20 / 1_000_000,
+    "cache_read_input_token_cost": 0.03 / 1_000_000,
+    "output_cost_per_token": 0.60 / 1_000_000,
+}
 EXPERIMENT_MODELS = (QWEN3_8_27B_MODEL, DEEPSEEK_V4_1_FLASH_MODEL)
 DEFAULT_SOLVER_MODEL = QWEN3_8_27B_MODEL
 DEFAULT_PROPOSER_MODEL = DEEPSEEK_V4_1_FLASH_MODEL
@@ -51,6 +65,7 @@ _EXPERIMENT_MODEL_VERSIONS = {
 # the lower output limit is the fixed experiment contract for both model arms.
 # Sources: https://huggingface.co/Qwen/Qwen3.8-27B
 #          https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash
+#          https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
 _EXPERIMENT_DECODING = {
     QWEN3_8_27B_MODEL: {
         "temperature": EXPERIMENT_TEMPERATURE,
@@ -59,6 +74,11 @@ _EXPERIMENT_DECODING = {
         "max_tokens": EXPERIMENT_MAX_OUTPUT_TOKENS,
     },
     DEEPSEEK_V4_1_FLASH_MODEL: {
+        "temperature": EXPERIMENT_TEMPERATURE,
+        "top_p": EXPERIMENT_TOP_P,
+        "max_tokens": EXPERIMENT_MAX_OUTPUT_TOKENS,
+    },
+    DEEPSEEK_V4_1_FLASH_1214_MODEL: {
         "temperature": EXPERIMENT_TEMPERATURE,
         "top_p": EXPERIMENT_TOP_P,
         "max_tokens": EXPERIMENT_MAX_OUTPUT_TOKENS,
@@ -82,7 +102,32 @@ _EXPERIMENT_REQUEST_OVERRIDES: dict[str, dict[str, object]] = {
             },
         }
     },
+    DEEPSEEK_V4_1_FLASH_1214_MODEL: {
+        "extra_body": {
+            "chat_template_kwargs": {
+                "reasoning_effort": DEEPSEEK_REASONING_EFFORT,
+                "thinking": True,
+            },
+        },
+        # LiteLLM's DeepInfra provider drops `seed` under drop_params. Allow it so the recorded seed is sent.
+        "allowed_openai_params": ["seed"],
+    },
 }
+
+
+def register_hosted_model_prices() -> None:
+    """Give LiteLLM the DeepInfra price of the 1214 route so its cost is not 0.0."""
+    import litellm
+
+    litellm.register_model(
+        {
+            DEEPSEEK_V4_1_FLASH_1214_MODEL: {
+                **DEEPSEEK_V4_1_FLASH_1214_PRICE,
+                "litellm_provider": "deepinfra",
+                "mode": "chat",
+            }
+        }
+    )
 
 
 def experiment_decoding(model: str, *, agentic: bool = True) -> dict[str, int | float | str]:
@@ -125,7 +170,7 @@ def experiment_model_version(model: str) -> str:
     Raises:
         ValueError: The model is not part of the experiment matrix.
     """
-    if model.startswith("openrouter/"):
+    if model.startswith(("openrouter/", "deepinfra/")):
         return "provider-managed; checkpoint revision unavailable"
     if model not in _EXPERIMENT_MODEL_VERSIONS:
         supported = ", ".join(_EXPERIMENT_MODEL_VERSIONS)
@@ -194,6 +239,8 @@ def validate_experiment_vllm_version(model: str, version: str) -> None:
         ValueError: The model or installed serving version is unsupported.
     """
     validate_experiment_model_pair(model, model)
+    if model not in EXPERIMENT_MODELS:
+        raise ValueError(f"{model} is not served by local vLLM; expected one of: {', '.join(EXPERIMENT_MODELS)}")
     if model == DEEPSEEK_V4_1_FLASH_MODEL:
         expected = DEEPSEEK_VLLM_VERSION
         if Version(version) != Version(expected):

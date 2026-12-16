@@ -1,6 +1,7 @@
 """Share the reviewed HotPotQA role budgets across benchmark model clients."""
 
 from examples.common.experiment_models import (
+    DEEPSEEK_V4_1_FLASH_1214_MODEL,
     DEEPSEEK_V4_1_FLASH_MODEL,
     DEFAULT_PROPOSER_MODEL,
     DEFAULT_SOLVER_MODEL,
@@ -20,6 +21,7 @@ SOLVER_THINKING_TOKENS = 32_768
 OPTIMIZER_MAX_TOKENS = {
     QWEN3_8_27B_MODEL: 32_768,
     DEEPSEEK_V4_1_FLASH_MODEL: 131_072,
+    DEEPSEEK_V4_1_FLASH_1214_MODEL: 131_072,
 }
 OPTIMIZER_THINKING_TOKENS = {
     QWEN3_8_27B_MODEL: 24_576,
@@ -73,10 +75,14 @@ def resolve_benchmark_lm_kwargs(
     }
     extra_body = kwargs["extra_body"]
     assert isinstance(extra_body, dict)
-    kwargs["extra_body"] = {
-        **extra_body,
-        "thinking_token_budget": SOLVER_THINKING_TOKENS if role == SOLVER_ROLE else OPTIMIZER_THINKING_TOKENS[model],
-    }
+    # DeepInfra's chat API has no thinking_token_budget field, so it is not sent or recorded there.
+    if not model.startswith("deepinfra/"):
+        kwargs["extra_body"] = {
+            **extra_body,
+            "thinking_token_budget": SOLVER_THINKING_TOKENS
+            if role == SOLVER_ROLE
+            else OPTIMIZER_THINKING_TOKENS[model],
+        }
     if api_base is not None:
         kwargs["api_base"] = api_base
     return kwargs

@@ -2,6 +2,10 @@
 
 from pathlib import Path
 
+from examples.common.experiment_models import DEEPSEEK_V4_1_FLASH_1214_MODEL
+
+# SkillsBench alone defaults to the 1214 checkpoint for both the agent and the proposer.
+DEFAULT_MODEL = DEEPSEEK_V4_1_FLASH_1214_MODEL
 DEFAULT_SKILLSBENCH_ROOT = Path.home() / ".cache" / "gepa" / "skillsbench"
 HARNESS_VERSION = "skillsbench-benchflow-v1"
 SPLIT_POLICY = "sha256-v1-task-id-60-20-20"

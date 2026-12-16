@@ -1,9 +1,17 @@
+import importlib
 import random
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
+from examples.common import benchmark_runner
 from examples.common.benchmark_runner import build_parser, resolve_models, validate_definition
+from examples.common.experiment_models import (
+    DEEPSEEK_V4_1_FLASH_1214_MODEL,
+    DEEPSEEK_V4_1_FLASH_MODEL,
+    QWEN3_8_27B_MODEL,
+)
 from examples.common.react_v2 import build_react_v2_strategy
 from examples.skillsbench import main as skillsbench
 from gepa.adapters.skillsbench_adapter import SkillsBenchAdapter
@@ -11,9 +19,17 @@ from gepa.core.adapter import EvaluationBatch
 from gepa.strategies.forest_constants import BROAD_EDIT_TOOL_SET
 from tests.test_skillsbench_adapter import FakeBench, _make_skillsbench, _value_after
 
+BENCH_1214_MODEL = "openai/deepseek-ai/DeepSeek-V4.1-Flash-1214"
+AGENT_ENV_1214 = {"LLM_BASE_URL": "https://api.deepinfra.com/v1/openai", "LLM_REASONING_EFFORT": "high"}
+
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
+    # BenchFlow sends the agent requests to DeepInfra with OPENAI_API_KEY, so both hold the same test key.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BENCHFLOW_DOTENV_PATH", raising=False)
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "test-deepinfra-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-deepinfra-key")
     root = tmp_path / "skillsbench"
     head = _make_skillsbench(root)
     for task_id in "abcde":
@@ -30,11 +46,21 @@ def harness(tmp_path, monkeypatch):
         lambda config: SkillsBenchAdapter(replace(config, source_ref=head), runner=bench),
     )
 
+    argv = [
+        "--run-dir",
+        str(tmp_path / "run"),
+        "--skillsbench-root",
+        str(root),
+        "--jobs-dir",
+        str(jobs),
+        "--allow-api-calls",
+    ]
+
     def build(*extra):
-        argv = ["--run-dir", str(tmp_path / "run"), "--skillsbench-root", str(root), "--jobs-dir", str(jobs), *extra]
-        args = build_parser("skillsbench", skillsbench.add_arguments).parse_args(argv)
+        args = build_parser("skillsbench", skillsbench.add_arguments).parse_args([*argv, *extra])
         return skillsbench.build_benchmark(args, resolve_models(args))
 
+    build.argv = argv
     return build, bench
 
 
@@ -59,15 +85,152 @@ def test_definition_has_both_components_and_only_real_tasks(harness):
     assert definition.source["splits"] == skillsbench.split_tasks(list("abcde"))
 
 
-def test_oracle_agent_sends_no_model(harness):
+def test_default_agent_and_proposer_use_deepseek_1214(harness):
     build, bench = harness
-    definition = build("--agent", "oracle")
+    args = build_parser("skillsbench", skillsbench.add_arguments).parse_args(["--allow-api-calls"])
+    models = resolve_models(args)
+    assert models.solver_model == models.proposer_model == DEEPSEEK_V4_1_FLASH_1214_MODEL
+    assert models.proposer_api_base is None
+    template_kwargs = models.proposer_kwargs["extra_body"]["chat_template_kwargs"]
+    assert template_kwargs == {"thinking": True, "reasoning_effort": 75}
+    definition = build()
+    assert definition.runtime["agent_model"] == DEEPSEEK_V4_1_FLASH_1214_MODEL
+    record = (definition.trainset + definition.valset + definition.testset)[0]
+    definition.adapter.evaluate([record], definition.seed_candidate)
+    # BenchFlow has no deepinfra provider: the agent uses DeepInfra's OpenAI-compatible API.
+    assert _value_after(bench.commands[0], "--model") == [BENCH_1214_MODEL]
+    assert not any(arg.startswith("deepinfra/") for arg in bench.commands[0])
+    assert definition.runtime["bench_model"] == BENCH_1214_MODEL
+    # OpenHands has no BenchFlow effort option; it reads its own LLM_REASONING_EFFORT setting.
+    assert sorted(_value_after(bench.commands[0], "--agent-env")) == [
+        "LLM_BASE_URL=https://api.deepinfra.com/v1/openai",
+        "LLM_REASONING_EFFORT=high",
+    ]
+    assert definition.runtime["agent_env"] == AGENT_ENV_1214
+
+
+def test_other_agent_models_get_no_agent_env(harness):
+    build, bench = harness
+    definition = build("--model", QWEN3_8_27B_MODEL, "--reflection-model", DEEPSEEK_V4_1_FLASH_MODEL)
+    assert definition.runtime["agent_env"] == {}
+    assert definition.runtime["bench_model"] == QWEN3_8_27B_MODEL
+    record = (definition.trainset + definition.valset + definition.testset)[0]
+    definition.adapter.evaluate([record], definition.seed_candidate)
+    assert "--agent-env" not in bench.commands[0]
+
+
+def test_run_contract_records_only_what_the_agent_gets(harness, monkeypatch):
+    build, _ = harness
+    definition = build()
+    seen = {}
+
+    def capture(args, definition, models, identity, conditions):
+        seen.update(identity=identity, models=models)
+        return 0
+
+    monkeypatch.setattr(benchmark_runner, "_execute_stages", capture)
+    assert skillsbench.main(build.argv) == 0
+    solver = seen["identity"]["solver"]
+    assert solver["model"] == DEEPSEEK_V4_1_FLASH_1214_MODEL
+    # No temperature, top_p, seed or chat-template settings reach the OpenHands agent.
+    assert solver["kwargs"] == {}
+    assert seen["identity"]["runtime"]["agent_env"] == AGENT_ENV_1214
+    assert seen["identity"]["runtime"]["bench_model"] == BENCH_1214_MODEL
+    assert "provider defaults" in seen["identity"]["runtime"]["agent_sampling"]
+    # The proposer still gets the full settings, including the seed it now sends.
+    proposer = seen["models"].proposer_kwargs
+    assert proposer["seed"] == 0 and proposer["allowed_openai_params"] == ["seed"]
+    assert proposer["temperature"] == 1.0 and proposer["top_p"] == 0.95
+    assert definition.runtime["agent_env"] == seen["identity"]["runtime"]["agent_env"]
+
+
+def _capture_stages(monkeypatch):
+    seen = {}
+
+    def capture(args, definition, models, identity, conditions):
+        seen.update(identity=identity, models=models)
+        return 0
+
+    monkeypatch.setattr(benchmark_runner, "_execute_stages", capture)
+    return seen
+
+
+def test_hosted_default_needs_allow_api_calls(harness, monkeypatch):
+    build, bench = harness
+    seen = _capture_stages(monkeypatch)
+    argv = [arg for arg in build.argv if arg != "--allow-api-calls"]
+    for mode in ("optimize", "baseline"):
+        with pytest.raises(ValueError, match="requires --allow-api-calls"):
+            skillsbench.main([*argv, "--mode", mode])
+    # The proposer of an oracle optimization run still calls the hosted model.
+    with pytest.raises(ValueError, match="requires --allow-api-calls"):
+        skillsbench.main([*argv, "--agent", "oracle"])
+    assert not seen and not bench.commands
+
+
+@pytest.mark.parametrize("agent", ["oracle", "nop"])
+def test_oracle_baseline_runs_without_allow_api_calls(harness, monkeypatch, agent):
+    build, _ = harness
+    seen = _capture_stages(monkeypatch)
+    argv = [arg for arg in build.argv if arg != "--allow-api-calls"]
+    assert skillsbench.main([*argv, "--agent", agent, "--mode", "baseline"]) == 0
+    assert seen["identity"]["runtime"]["agent_model"] is None
+
+
+@pytest.mark.parametrize("benchmark", ["hotpotqa", "skillsbench"])
+def test_shared_runner_gates_hosted_models_and_registers_their_price(benchmark, tmp_path, monkeypatch):
+    registered = []
+    monkeypatch.setattr(benchmark_runner, "register_hosted_model_prices", lambda: registered.append(True))
+    add_arguments = importlib.import_module(f"examples.{benchmark}.main").add_arguments
+    parser = build_parser(benchmark, add_arguments)
+    hosted = ["--run-dir", str(tmp_path), "--model", DEEPSEEK_V4_1_FLASH_1214_MODEL]
+    hosted += ["--reflection-model", DEEPSEEK_V4_1_FLASH_1214_MODEL]
+    with pytest.raises(ValueError, match="requires --allow-api-calls"):
+        resolve_models(parser.parse_args(hosted))
+    assert resolve_models(parser.parse_args([*hosted, "--allow-api-calls"])).proposer_model == (
+        DEEPSEEK_V4_1_FLASH_1214_MODEL
+    )
+    assert registered == [True]
+    # Local vLLM models need no flag and register no price.
+    local = ["--run-dir", str(tmp_path), "--model", QWEN3_8_27B_MODEL, "--reflection-model", DEEPSEEK_V4_1_FLASH_MODEL]
+    assert resolve_models(parser.parse_args(local)).solver_model == QWEN3_8_27B_MODEL
+    assert registered == [True]
+
+
+@pytest.mark.parametrize("benchmark", ["hotpotqa", "appworld", "taubench", "terminalbench", "obliqbench"])
+def test_other_benchmarks_keep_the_qwen_and_old_deepseek_defaults(benchmark):
+    add_arguments = importlib.import_module(f"examples.{benchmark}.main").add_arguments
+    args = build_parser(benchmark, add_arguments).parse_args([])
+    assert (args.model, args.reflection_model) == (QWEN3_8_27B_MODEL, DEEPSEEK_V4_1_FLASH_MODEL)
+
+
+def test_api_profile_accepts_the_skillsbench_default_pair(tmp_path, monkeypatch):
+    def reached_profile(path):
+        raise RuntimeError("profile reached")
+
+    monkeypatch.setattr(benchmark_runner, "load_profile", reached_profile)
+    parser = build_parser("skillsbench", skillsbench.add_arguments)
+    args = parser.parse_args(["--api-profile", str(tmp_path / "p.json"), "--allow-api-calls"])
+    with pytest.raises(RuntimeError, match="profile reached"):
+        resolve_models(args)
+    args = parser.parse_args(
+        ["--api-profile", str(tmp_path / "p.json"), "--allow-api-calls", "--model", QWEN3_8_27B_MODEL]
+    )
+    with pytest.raises(ValueError, match="API profile owns model"):
+        resolve_models(args)
+
+
+@pytest.mark.parametrize("agent", ["oracle", "nop"])
+def test_oracle_agent_sends_no_model(harness, agent):
+    build, bench = harness
+    definition = build("--agent", agent)
     assert definition.runtime["agent_model"] is None
     adapter = definition.adapter
     record = (definition.trainset + definition.valset + definition.testset)[0]
     adapter.evaluate([record], definition.seed_candidate)
     assert "--model" not in bench.commands[0]
-    assert _value_after(bench.commands[0], "--agent") == ["oracle"]
+    assert _value_after(bench.commands[0], "--agent") == [agent]
+    assert definition.runtime["agent_env"] == {}
 
 
 def test_wrapper_checks_split_and_record_drift(harness):
@@ -140,3 +303,87 @@ def test_forest_strategy_accepts_the_seed_with_its_skill_list(harness, level):
     )
     strategy.validate_candidate(definition.seed_candidate)
     strategy.validate_candidate({**definition.seed_candidate, "skills": "- gamma\n- alpha"})
+
+
+def test_bench_model_maps_only_deepinfra_routes():
+    assert skillsbench.bench_model(DEEPSEEK_V4_1_FLASH_1214_MODEL) == BENCH_1214_MODEL
+    assert skillsbench.bench_model(QWEN3_8_27B_MODEL) == QWEN3_8_27B_MODEL
+    assert skillsbench.bench_model("openai/gpt-5-mini") == "openai/gpt-5-mini"
+
+
+@pytest.mark.parametrize("agent", ["codex-acp", "opencode", "claude-agent-acp", "pi-acp"])
+def test_deepinfra_agent_must_be_openhands(harness, agent):
+    build, bench = harness
+    with pytest.raises(ValueError, match="only with --agent openhands"):
+        build("--agent", agent)
+    assert not bench.commands
+
+
+def test_openhands_rejects_a_deepinfra_model_without_a_base_url(harness):
+    build, _ = harness
+    args = build_parser("skillsbench", skillsbench.add_arguments).parse_args(build.argv)
+    # The shared pair check rejects this model first; this guard stops it too if that check changes.
+    models = replace(resolve_models(args), solver_model="deepinfra/x/y")
+    with pytest.raises(ValueError, match="only with --agent openhands"):
+        skillsbench.build_benchmark(args, models)
+
+
+@pytest.mark.parametrize("agent", ["oracle", "nop"])
+def test_oracle_needs_no_deepinfra_settings(harness, monkeypatch, agent):
+    build, _ = harness
+    monkeypatch.delenv("DEEPINFRA_API_KEY")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    Path(".env").write_text("OPENAI_API_KEY=from-dotenv\n")
+    definition = build("--agent", agent, "--mode", "baseline", "--max-cost-usd", "1.5")
+    assert definition.runtime["agent_model"] is None
+    assert definition.runtime["max_cost_usd_per_job"] == 1.5
+
+
+def test_deepinfra_agent_refuses_a_different_openai_key(harness, monkeypatch):
+    build, _ = harness
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "secret-deepinfra-value")
+    monkeypatch.setenv("OPENAI_API_KEY", "secret-openai-value")
+    with pytest.raises(ValueError, match="must equal DEEPINFRA_API_KEY") as error:
+        build()
+    assert "secret-deepinfra-value" not in str(error.value)
+    assert "secret-openai-value" not in str(error.value)
+
+
+def test_deepinfra_agent_needs_the_deepinfra_key(harness, monkeypatch):
+    build, _ = harness
+    monkeypatch.delenv("DEEPINFRA_API_KEY")
+    with pytest.raises(ValueError, match="DEEPINFRA_API_KEY must be set"):
+        build()
+
+
+def test_deepinfra_agent_accepts_equal_keys(harness):
+    build, _ = harness
+    assert build().runtime["bench_model"] == BENCH_1214_MODEL
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_deepinfra_agent_refuses_a_dotenv_openai_key(harness, monkeypatch, tmp_path, named):
+    build, _ = harness
+    dotenv = tmp_path / ("custom.env" if named else ".env")
+    dotenv.write_text("# comment\nexport OPENAI_API_KEY=secret-dotenv-value\n")
+    if named:
+        monkeypatch.setenv("BENCHFLOW_DOTENV_PATH", str(dotenv))
+    with pytest.raises(ValueError, match="sets OPENAI_API_KEY") as error:
+        build()
+    assert "secret-dotenv-value" not in str(error.value)
+
+
+def test_deepinfra_agent_refuses_a_cost_cap(harness):
+    build, _ = harness
+    with pytest.raises(ValueError, match="--max-cost-usd"):
+        build("--max-cost-usd", "2")
+
+
+def test_deepinfra_agent_refuses_a_dotenv_redirect(harness, tmp_path):
+    build, bench = harness
+    (tmp_path / "other.env").write_text("OPENAI_API_KEY=secret-dotenv-value\n")
+    (tmp_path / ".env").write_text("export BENCHFLOW_DOTENV_PATH=other.env\n")
+    with pytest.raises(ValueError, match="BENCHFLOW_DOTENV_PATH") as error:
+        build()
+    assert "secret-dotenv-value" not in str(error.value)
+    assert not bench.commands

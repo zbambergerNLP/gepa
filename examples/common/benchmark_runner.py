@@ -569,12 +569,8 @@ def _run_condition_locked(
     proposer_identity_kwargs = deepcopy(models.proposer_kwargs)
     if definition.runtime.get("task_continuation") and "api_base" in proposer_identity_kwargs:
         proposer_identity_kwargs["api_base"] = stable_api_base_identity(proposer_identity_kwargs["api_base"])
-    # Strategy-based conditions build their own prompts, so only the default reflection path uses these.
-    reflection_templates = (
-        {}
-        if condition in FOREST_CONDITIONS or condition == "counterfactual"
-        else definition.reflection_prompt_templates
-    )
+    # FOREST strategies write their own prompts. The other conditions render these per-component templates.
+    reflection_templates = {} if condition in FOREST_CONDITIONS else definition.reflection_prompt_templates
     contract = {
         "schema_version": 2,
         "identity": identity,

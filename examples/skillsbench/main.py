@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from examples.common.benchmark_runner import run_cli
 from examples.common.benchmark_types import BenchmarkDefinition, BenchmarkModels
+from examples.common.experiment_models import DEEPSEEK_V4_1_FLASH_1214_MODEL, register_hosted_model_prices
 from examples.common.react_v2 import resolve_template_family, structured_prompt
 from examples.skillsbench.benchmark_settings import (
     DEFAULT_MODEL,
@@ -32,6 +34,10 @@ from gepa.adapters.skillsbench_adapter.skillsbench_adapter import SKILLS_COMPONE
 from gepa.strategies.document_template import VerbatimPromptTemplate
 
 COMPONENT = "instruction"
+# BenchFlow sends OpenHands only --model and --agent-env. OpenHands takes no ACP effort option, so the
+# reasoning effort goes through its own LLM_REASONING_EFFORT setting.
+OPENHANDS_AGENT_ENV = {DEEPSEEK_V4_1_FLASH_1214_MODEL: {"LLM_REASONING_EFFORT": "high"}}
+AGENT_SAMPLING = "provider defaults: BenchFlow sends the agent no temperature, top_p, seed or max_tokens"
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -55,11 +61,22 @@ def split_tasks(task_ids: list[str]) -> dict[str, list[str]]:
     return {"train": ordered[:train_end], "val": ordered[train_end:val_end], "test": ordered[val_end:]}
 
 
+def agent_env(args: argparse.Namespace, models: BenchmarkModels) -> dict[str, str]:
+    """Return the environment variables that carry the agent's model settings."""
+    return dict(OPENHANDS_AGENT_ENV.get(models.solver_model, {})) if args.agent == "openhands" else {}
+
+
+def configure_models(args: argparse.Namespace, models: BenchmarkModels) -> BenchmarkModels:
+    """Record no solver request settings: the agent gets only the model and its agent environment."""
+    return replace(models, solver_kwargs={})
+
+
 def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> BenchmarkDefinition:
     """Bind the pinned task list, the BenchFlow harness and both editable components."""
     if args.parallel_jobs < 1 or args.skills_budget_chars < 1:
         raise ValueError("--parallel-jobs and --skills-budget-chars must be positive")
     oracle = args.agent == "oracle"
+    env = {} if oracle else agent_env(args, models)
     adapter = SkillsBenchAdapter(
         SkillsBenchConfig(
             agent=args.agent,
@@ -72,6 +89,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
             bench_executable=args.bench_executable,
             max_cost_usd=args.max_cost_usd,
             skills_budget_chars=args.skills_budget_chars,
+            agent_env=env,
         )
     )
     task_ids = sorted(task for task in adapter.library.task_skills if (adapter.tasks_dir / task / "task.md").is_file())
@@ -103,6 +121,8 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
             "harness": HARNESS_VERSION,
             "agent": args.agent,
             "agent_model": None if oracle else models.solver_model,
+            "agent_env": env,
+            "agent_sampling": None if oracle else AGENT_SAMPLING,
             "sandbox": args.sandbox,
             # Upper bound: each distinct skill set is its own job, so with @task every job has one trial.
             "max_trials_per_job": args.max_workers,
@@ -123,8 +143,13 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
 
 def main(argv: list[str] | None = None) -> int:
     """Route the entrypoint into the shared runner."""
+    register_hosted_model_prices()
     return run_cli(
-        benchmark_name="skillsbench", build_benchmark=build_benchmark, add_arguments=add_arguments, argv=argv
+        benchmark_name="skillsbench",
+        build_benchmark=build_benchmark,
+        add_arguments=add_arguments,
+        argv=argv,
+        configure_models=configure_models,
     )
 
 

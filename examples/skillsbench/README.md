@@ -52,8 +52,18 @@ SkillsBench uses one model for the agent and the proposer. The default is
 `deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214`, the
 [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 checkpoint at revision `1589ebaad349c28fa53ee02584ff0b48c1728522`, served by
-DeepInfra. The request settings are the same as for DeepSeek-V4.1-Flash:
-temperature 1.0, top-p 0.95, thinking on and reasoning effort 75.
+DeepInfra.
+
+The two roles get different settings:
+
+- The OpenHands agent gets the model and reasoning effort `high`. BenchFlow
+  sends only `--model` and `--agent-env LLM_REASONING_EFFORT=high`, because
+  OpenHands takes no BenchFlow effort option. The agent does not get a
+  temperature, top-p, seed or output limit, so the provider defaults apply.
+  The run identity records an empty solver `kwargs` and the agent environment
+  in `runtime.agent_env`.
+- The proposer gets the full DeepSeek-V4.1-Flash settings: temperature 1.0,
+  top-p 0.95, thinking on, reasoning effort 75 and seed 0.
 
 This default applies to SkillsBench only. The other benchmarks keep
 Qwen3.8-27B and the older DeepSeek-V4.1-Flash on local vLLM. To use that pair
@@ -75,8 +85,18 @@ export LLM_API_KEY="$DEEPINFRA_API_KEY"
 export LLM_BASE_URL=https://api.deepinfra.com/v1/openai
 ```
 
-You do not need `--api-base`. LiteLLM's DeepInfra provider does not send the
-request `seed`, so the proposer runs without one.
+You do not need `--api-base`. LiteLLM's DeepInfra provider drops `seed` by
+default, so the proposer settings allow it explicitly and the request carries
+seed 0.
+
+LiteLLM has no price for this model. The entrypoint registers the DeepInfra
+price ($0.20 per 1M input tokens, $0.03 per 1M cached input tokens, $0.60 per
+1M output tokens), so the proposer cost is not 0.0.
+
+Do not use `--max-cost-usd` with this model. BenchFlow does not know the agent
+cost on this route, and an unknown cost stops new rollouts after the first
+rollout. Run without a cost cap, or give BenchFlow `--token-budget` through
+`SkillsBenchConfig.extra_args` (the entrypoint has no flag for it).
 
 A free check with the reference solutions (no model calls):
 

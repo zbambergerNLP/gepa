@@ -234,6 +234,8 @@ class SkillsBenchConfig:
             that do not fit lose their description, and then their line. The
             default is the Codex budget.
         skill_description_chars: Most characters of one skill description in the listing.
+        agent_env: Agent environment variables, each sent as ``--agent-env KEY=VALUE``. OpenHands
+            takes its reasoning effort this way (``LLM_REASONING_EFFORT``).
         extra_args: More arguments for ``bench eval run``. Do not repeat the flags the adapter sets
             (``--jobs-dir``, ``--job-name``, ``--include``, ``--skill-mode``, ``--skills-dir``): the last
             value wins, and the adapter reads results from its own job folder.
@@ -252,6 +254,7 @@ class SkillsBenchConfig:
     max_cost_usd: float | None = None
     skills_budget_chars: int = 8_000
     skill_description_chars: int = 1_024
+    agent_env: dict[str, str] = field(default_factory=dict)
     extra_args: list[str] = field(default_factory=list)
     max_trace_chars: int = 12_000
 
@@ -309,6 +312,8 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
             command += ["--extra-instruction", extra_instruction]
         if cfg.max_cost_usd is not None:
             command += ["--max-cost-usd", str(cfg.max_cost_usd)]
+        for key, value in cfg.agent_env.items():
+            command += ["--agent-env", f"{key}={value}"]
         for task_id in task_ids:
             command += ["--include", task_id]
         return command + list(cfg.extra_args)

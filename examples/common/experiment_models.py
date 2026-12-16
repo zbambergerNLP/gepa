@@ -42,6 +42,13 @@ DEEPSEEK_V4_1_FLASH_MODEL_INFO = {
 DEEPSEEK_V4_1_FLASH_1214_REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 DEEPSEEK_V4_1_FLASH_1214_MODEL = f"deepinfra/{DEEPSEEK_V4_1_FLASH_1214_REPO}"
 DEEPSEEK_V4_1_FLASH_1214_REVISION = "1589ebaad349c28fa53ee02584ff0b48c1728522"
+# LiteLLM has no price for this route, so its cost would read as 0.0. DeepInfra
+# price: $0.20 per 1M input, $0.03 per 1M cached input and $0.60 per 1M output tokens.
+DEEPSEEK_V4_1_FLASH_1214_PRICE = {
+    "input_cost_per_token": 0.20 / 1_000_000,
+    "cache_read_input_token_cost": 0.03 / 1_000_000,
+    "output_cost_per_token": 0.60 / 1_000_000,
+}
 EXPERIMENT_MODELS = (QWEN3_8_27B_MODEL, DEEPSEEK_V4_1_FLASH_MODEL)
 DEFAULT_SOLVER_MODEL = QWEN3_8_27B_MODEL
 DEFAULT_PROPOSER_MODEL = DEEPSEEK_V4_1_FLASH_MODEL
@@ -100,9 +107,26 @@ _EXPERIMENT_REQUEST_OVERRIDES: dict[str, dict[str, object]] = {
                 "reasoning_effort": DEEPSEEK_REASONING_EFFORT,
                 "thinking": True,
             },
-        }
+        },
+        # LiteLLM's DeepInfra provider drops `seed` under drop_params. Allow it so the recorded seed is sent.
+        "allowed_openai_params": ["seed"],
     },
 }
+
+
+def register_hosted_model_prices() -> None:
+    """Give LiteLLM the DeepInfra price of the 1214 route so its cost is not 0.0."""
+    import litellm
+
+    litellm.register_model(
+        {
+            DEEPSEEK_V4_1_FLASH_1214_MODEL: {
+                **DEEPSEEK_V4_1_FLASH_1214_PRICE,
+                "litellm_provider": "deepinfra",
+                "mode": "chat",
+            }
+        }
+    )
 
 
 def experiment_decoding(model: str, *, agentic: bool = True) -> dict[str, int | float | str]:

@@ -37,11 +37,13 @@ def harness(tmp_path, monkeypatch):
         lambda config: SkillsBenchAdapter(replace(config, source_ref=head), runner=bench),
     )
 
+    argv = ["--run-dir", str(tmp_path / "run"), "--skillsbench-root", str(root), "--jobs-dir", str(jobs)]
+
     def build(*extra):
-        argv = ["--run-dir", str(tmp_path / "run"), "--skillsbench-root", str(root), "--jobs-dir", str(jobs), *extra]
-        args = build_parser("skillsbench", skillsbench.add_arguments).parse_args(argv)
+        args = build_parser("skillsbench", skillsbench.add_arguments).parse_args([*argv, *extra])
         return skillsbench.build_benchmark(args, resolve_models(args))
 
+    build.argv = argv
     return build, bench
 
 
@@ -79,6 +81,42 @@ def test_default_agent_and_proposer_use_deepseek_1214(harness):
     record = (definition.trainset + definition.valset + definition.testset)[0]
     definition.adapter.evaluate([record], definition.seed_candidate)
     assert _value_after(bench.commands[0], "--model") == [DEEPSEEK_V4_1_FLASH_1214_MODEL]
+    # OpenHands has no BenchFlow effort option; it reads its own LLM_REASONING_EFFORT setting.
+    assert _value_after(bench.commands[0], "--agent-env") == ["LLM_REASONING_EFFORT=high"]
+    assert definition.runtime["agent_env"] == {"LLM_REASONING_EFFORT": "high"}
+
+
+def test_other_agent_models_get_no_agent_env(harness):
+    build, bench = harness
+    definition = build("--model", QWEN3_8_27B_MODEL, "--reflection-model", DEEPSEEK_V4_1_FLASH_MODEL)
+    assert definition.runtime["agent_env"] == {}
+    record = (definition.trainset + definition.valset + definition.testset)[0]
+    definition.adapter.evaluate([record], definition.seed_candidate)
+    assert "--agent-env" not in bench.commands[0]
+
+
+def test_run_contract_records_only_what_the_agent_gets(harness, monkeypatch):
+    build, _ = harness
+    definition = build()
+    seen = {}
+
+    def capture(args, definition, models, identity, conditions):
+        seen.update(identity=identity, models=models)
+        return 0
+
+    monkeypatch.setattr(benchmark_runner, "_execute_stages", capture)
+    assert skillsbench.main(build.argv) == 0
+    solver = seen["identity"]["solver"]
+    assert solver["model"] == DEEPSEEK_V4_1_FLASH_1214_MODEL
+    # No temperature, top_p, seed or chat-template settings reach the OpenHands agent.
+    assert solver["kwargs"] == {}
+    assert seen["identity"]["runtime"]["agent_env"] == {"LLM_REASONING_EFFORT": "high"}
+    assert "provider defaults" in seen["identity"]["runtime"]["agent_sampling"]
+    # The proposer still gets the full settings, including the seed it now sends.
+    proposer = seen["models"].proposer_kwargs
+    assert proposer["seed"] == 0 and proposer["allowed_openai_params"] == ["seed"]
+    assert proposer["temperature"] == 1.0 and proposer["top_p"] == 0.95
+    assert definition.runtime["agent_env"] == seen["identity"]["runtime"]["agent_env"]
 
 
 @pytest.mark.parametrize("benchmark", ["hotpotqa", "appworld", "taubench", "terminalbench", "obliqbench"])

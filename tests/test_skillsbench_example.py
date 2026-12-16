@@ -118,6 +118,10 @@ def test_deepinfra_agent_may_run_restricted_web_tasks(harness, monkeypatch):
     monkeypatch.setenv("BENCHFLOW_RESTRICTED_WEB_MODELS", "openai/other")
     build()
     assert os.environ["BENCHFLOW_RESTRICTED_WEB_MODELS"] == "openai/other," + BENCH_1214_MODEL
+    # BenchFlow also accepts whitespace between names, so a spaced list keeps one copy too.
+    monkeypatch.setenv("BENCHFLOW_RESTRICTED_WEB_MODELS", "openai/other " + BENCH_1214_MODEL)
+    build()
+    assert os.environ["BENCHFLOW_RESTRICTED_WEB_MODELS"] == "openai/other " + BENCH_1214_MODEL
 
 
 @pytest.mark.parametrize(

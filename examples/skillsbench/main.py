@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import hmac
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -99,7 +100,8 @@ def allow_restricted_web_model(model: str) -> None:
     web search or retrieval, so the model goes into BENCHFLOW_RESTRICTED_WEB_MODELS. The bench
     subprocess inherits it, and BenchFlow records the override in each job's config.json.
     """
-    current = [name for name in os.environ.get(RESTRICTED_WEB_MODELS_ENV, "").split(",") if name]
+    # BenchFlow splits the value on commas and whitespace.
+    current = [name for name in re.split(r"[,\s]+", os.environ.get(RESTRICTED_WEB_MODELS_ENV, "")) if name]
     if model not in current:
         os.environ[RESTRICTED_WEB_MODELS_ENV] = ",".join([*current, model])
 
@@ -176,8 +178,8 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
     check_deepinfra_agent(args, models)
     scripted = args.agent in SCRIPTED_AGENTS
     env = {} if scripted else agent_env(args, models)
-    # Only a DeepInfra model with OpenHands gets an agent environment, so env marks a DeepInfra agent.
-    restricted_web_model = bench_model(models.solver_model) if env else None
+    deepinfra_agent = args.agent == "openhands" and models.solver_model.startswith("deepinfra/")
+    restricted_web_model = bench_model(models.solver_model) if deepinfra_agent else None
     if restricted_web_model:
         allow_restricted_web_model(restricted_web_model)
     adapter = SkillsBenchAdapter(

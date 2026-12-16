@@ -22,6 +22,7 @@ calls the ``bench`` executable through a subprocess.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import shutil
@@ -37,6 +38,8 @@ from typing import Any, TypedDict
 
 from gepa.core.adapter import EvaluationBatch, GEPAAdapter
 from gepa.strategies.text_limits import clip_text
+
+logger = logging.getLogger(__name__)
 
 COMPONENT_NAME = "instruction"
 SKILLS_COMPONENT = "skills"
@@ -76,7 +79,7 @@ class SkillsBenchTrajectory(TypedDict):
 
 
 class SkillsBenchExecutionError(RuntimeError):
-    """BenchFlow did not produce a result for a requested task."""
+    """SkillsBench evaluation evidence is incomplete or out of order."""
 
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
@@ -240,6 +243,9 @@ class SkillsBenchConfig:
             (``--jobs-dir``, ``--job-name``, ``--include``, ``--skill-mode``, ``--skills-dir``): the last
             value wins, and the adapter reads results from its own job folder.
         max_trace_chars: Character limit for the agent trace in reflection feedback.
+        missing_result_retries: How many more ``bench eval run`` calls a task gets when BenchFlow
+            writes no result for it, for example when Docker does not answer. A task that still has
+            no result scores 0.0, and its output and trajectory carry BenchFlow's output as the error.
     """
 
     agent: str
@@ -257,6 +263,7 @@ class SkillsBenchConfig:
     agent_env: dict[str, str] = field(default_factory=dict)
     extra_args: list[str] = field(default_factory=list)
     max_trace_chars: int = 12_000
+    missing_result_retries: int = 1
 
 
 @dataclass
@@ -344,7 +351,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
         group_list = list(groups.values())
         with ThreadPoolExecutor(max_workers=max(1, min(self.config.parallel_jobs, len(group_list)))) as pool:
             found = pool.map(lambda group: self._run_group(group, instruction), group_list)
-        rollouts: dict[str, tuple[Path, list[Skill]]] = {}
+        rollouts: dict[str, tuple[Path | str, list[Skill]]] = {}
         for group, group_rollouts in zip(group_list, found, strict=True):
             for task_id, rollout_dir in group_rollouts.items():
                 rollouts[task_id] = (rollout_dir, group.skills)
@@ -354,6 +361,23 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
         trajectories: list[SkillsBenchTrajectory] = []
         for task_id in task_ids:
             rollout_dir, skills = rollouts[task_id]
+            if isinstance(rollout_dir, str):
+                # BenchFlow wrote no result, so the task counts as failed.
+                outputs.append(
+                    {
+                        "task_id": task_id,
+                        "reward": None,
+                        "error": rollout_dir,
+                        "rollout_dir": "",
+                        "elapsed_seconds": 0.0,
+                        "skills": [s.label(task_id) for s in skills],
+                        "unknown_skills": unknown[task_id],
+                    }
+                )
+                scores.append(0.0)
+                if capture_traces:
+                    trajectories.append(self._missing_trajectory(task_id, rollout_dir, skills, unknown[task_id]))
+                continue
             result = json.loads((rollout_dir / "result.json").read_text())
             reward = (result.get("rewards") or {}).get("reward")
             error = result.get("error") or result.get("verifier_error")
@@ -382,7 +406,8 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
             num_metric_calls=len(set(task_ids)),
         )
 
-    def _run_group(self, group: _Group, instruction: str) -> dict[str, Path]:
+    def _run_group(self, group: _Group, instruction: str) -> dict[str, Path | str]:
+        """Run one group and return each task's rollout folder, or the error when BenchFlow wrote no result."""
         job_name = f"gepa-{uuid.uuid4().hex[:12]}"
         skills_dir = Path(self.config.jobs_dir) / f"{job_name}.skills" if group.skills else None
         try:
@@ -405,25 +430,58 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 group.skills, self.config.skills_budget_chars, self.config.skill_description_chars
             )
             extra_instruction = "\n\n".join(part for part in (instruction.strip(), listing) if part)
-            completed = self._runner(self.build_command(group.task_ids, extra_instruction, job_name, skills_dir))
-            job_dir = Path(self.config.jobs_dir) / job_name
-            return {task_id: self._find_rollout(job_dir, task_id, completed) for task_id in group.task_ids}
+            found: dict[str, Path | str] = {}
+            pending = list(group.task_ids)
+            for attempt in range(max(0, self.config.missing_result_retries) + 1):
+                name = job_name if attempt == 0 else f"{job_name}-retry{attempt}"
+                completed = self._runner(self.build_command(pending, extra_instruction, name, skills_dir))
+                job_dir = Path(self.config.jobs_dir) / name
+                for task_id in pending:
+                    found[task_id] = self._find_rollout(job_dir, task_id, completed)
+                pending = [task_id for task_id in pending if isinstance(found[task_id], str)]
+                if not pending:
+                    break
+                logger.warning(
+                    "SkillsBench attempt %d wrote no result for %s: %s",
+                    attempt + 1,
+                    ", ".join(pending),
+                    found[pending[0]],
+                )
+            return found
         finally:
             # BenchFlow uploads the copy into the sandbox, so the host copy is not needed after the run.
             if skills_dir is not None:
                 shutil.rmtree(skills_dir, ignore_errors=True)
 
     @staticmethod
-    def _find_rollout(job_dir: Path, task_id: str, completed: subprocess.CompletedProcess) -> Path:
+    def _find_rollout(job_dir: Path, task_id: str, completed: subprocess.CompletedProcess) -> Path | str:
+        """Return the newest rollout folder of a task, or an error message when there is none."""
         matches = sorted(p.parent for p in job_dir.glob(f"{task_id}__*/result.json"))
         if not matches:
             detail = clip_text((completed.stderr or "") + (completed.stdout or ""), 2_000, head_and_tail=True)
-            raise SkillsBenchExecutionError(
+            return (
                 f"BenchFlow wrote no result for task {task_id!r} in {job_dir} "
                 f"(exit code {completed.returncode}): {detail}"
             )
         # Retries write more rollout folders; the newest one holds the final attempt.
         return max(matches, key=lambda p: (p / "result.json").stat().st_mtime)
+
+    def _missing_trajectory(
+        self, task_id: str, error: str, skills: Sequence[Skill], unknown: list[str]
+    ) -> SkillsBenchTrajectory:
+        return {
+            "task_id": task_id,
+            "reward": None,
+            "error": error,
+            "task_prompt": "",
+            "failed_tests": [],
+            "agent_trace": "",
+            "n_tool_calls": None,
+            "n_skill_invocations": None,
+            "task_skills": sorted(self.library.task_skills[task_id]),
+            "skills": [s.label(task_id) for s in skills],
+            "unknown_skills": unknown,
+        }
 
     def _trajectory(
         self,

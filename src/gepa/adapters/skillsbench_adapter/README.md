@@ -64,8 +64,11 @@ result = adapter.evaluate(batch, {"instruction": "Read each relevant skill befor
 
 Each task score is the official verifier reward (1.0 pass, 0.0 fail). A task
 with no reward (for example an agent timeout) scores 0.0, as in BenchFlow's own
-summary. If BenchFlow writes no `result.json` for a requested task, the adapter
-raises `SkillsBenchExecutionError` with BenchFlow's output.
+summary. If BenchFlow writes no `result.json` for a requested task (for example
+when Docker does not answer), the adapter runs that task again
+`missing_result_retries` times (default 1). A task that still has no result
+scores 0.0, and its `error` holds BenchFlow's output, so one infrastructure
+failure does not stop an optimization run.
 
 Tasks come from a pinned commit of `benchflow-ai/skillsbench`
 (`SKILLSBENCH_COMMIT`), so scores stay comparable across runs.

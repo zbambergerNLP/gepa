@@ -244,8 +244,10 @@ class SkillsBenchConfig:
             value wins, and the adapter reads results from its own job folder.
         max_trace_chars: Character limit for the agent trace in reflection feedback.
         missing_result_retries: How many more ``bench eval run`` calls a task gets when BenchFlow
-            writes no result for it, for example when Docker does not answer. A task that still has
-            no result scores 0.0, and its output and trajectory carry BenchFlow's output as the error.
+            writes no result for it, for example when Docker does not answer, or when its sandbox
+            failed before the agent started (an unscored result with no tool calls and no model
+            tokens, for example a failed image build). A task that still has no result scores 0.0,
+            and its output and trajectory carry BenchFlow's error as the error.
     """
 
     agent: str
@@ -380,12 +382,12 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 continue
             result = json.loads((rollout_dir / "result.json").read_text())
             reward = (result.get("rewards") or {}).get("reward")
-            error = result.get("error") or result.get("verifier_error")
+            error = _result_error(result)
             outputs.append(
                 {
                     "task_id": task_id,
                     "reward": reward,
-                    "error": None if error is None else str(error),
+                    "error": error,
                     "rollout_dir": str(rollout_dir),
                     "elapsed_seconds": _elapsed_seconds(result),
                     "skills": [s.label(task_id) for s in skills],
@@ -464,7 +466,15 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 f"(exit code {completed.returncode}): {detail}"
             )
         # Retries write more rollout folders; the newest one holds the final attempt.
-        return max(matches, key=lambda p: (p / "result.json").stat().st_mtime)
+        newest = max(matches, key=lambda p: (p / "result.json").stat().st_mtime)
+        result = json.loads((newest / "result.json").read_text())
+        if _sandbox_failed_before_agent(result):
+            # The agent did no work, so another attempt gives it no second chance at the task.
+            return (
+                f"BenchFlow could not start task {task_id!r} in {job_dir} "
+                f"({result.get('error_category') or 'no category'}): {_result_error(result)}"
+            )
+        return newest
 
     def _missing_trajectory(
         self, task_id: str, error: str, skills: Sequence[Skill], unknown: list[str]
@@ -568,6 +578,22 @@ def _feedback(trajectory: SkillsBenchTrajectory) -> str:
     if trajectory["unknown_skills"]:
         lines.append(f"These skill names match no skill and were ignored: {', '.join(trajectory['unknown_skills'])}.")
     return "\n".join(lines)
+
+
+def _sandbox_failed_before_agent(result: Mapping[str, Any]) -> bool:
+    """Return True for an unscored trial whose agent made no tool call and used no model tokens."""
+    agent_result = result.get("agent_result") or {}
+    tokens = result.get("n_input_tokens") or agent_result.get("n_input_tokens")
+    return result.get("rewards") is None and not result.get("n_tool_calls") and not tokens
+
+
+def _result_error(result: Mapping[str, Any]) -> str | None:
+    """Return the trial error, with a plain note when the kernel killed a process for memory."""
+    error = result.get("error") or result.get("verifier_error")
+    if (result.get("transport_error_info") or {}).get("oom_kills"):
+        note = "The sandbox ran out of memory: the kernel killed a process at the task's memory limit."
+        return f"{error}\n{note}" if error else note
+    return None if error is None else str(error)
 
 
 def _elapsed_seconds(result: Mapping[str, Any]) -> float:

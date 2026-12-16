@@ -49,7 +49,7 @@ def skillsbench(tmp_path):
     return root, _make_skillsbench(root)
 
 
-def _write_rollout(job_dir: Path, task_id: str, reward, tests=(), error=None, suffix="abc123"):
+def _write_rollout(job_dir: Path, task_id: str, reward, tests=(), error=None, suffix="abc123", n_tool_calls=7, **extra):
     rollout = job_dir / f"{task_id}__{suffix}"
     (rollout / "verifier").mkdir(parents=True)
     (rollout / "agent").mkdir()
@@ -58,10 +58,11 @@ def _write_rollout(job_dir: Path, task_id: str, reward, tests=(), error=None, su
         "rewards": None if reward is None else {"reward": reward},
         "error": error,
         "verifier_error": None,
-        "n_tool_calls": 7,
+        "n_tool_calls": n_tool_calls,
         "n_skill_invocations": 2,
         "started_at": "2026-12-15T10:00:00.000000",
         "finished_at": "2026-12-15T10:00:42.500000",
+        **extra,
     }
     (rollout / "result.json").write_text(json.dumps(result))
     (rollout / "prompts.json").write_text(json.dumps([f"Solve {task_id}."]))
@@ -324,6 +325,72 @@ def test_retry_that_writes_a_result_is_scored(tmp_path, skillsbench):
     assert len(calls) == 2
     assert result.scores == [1.0]
     assert result.outputs[0]["error"] is None
+
+
+def test_sandbox_failure_before_the_agent_is_retried(tmp_path, skillsbench):
+    adapter, _ = _adapter(tmp_path, skillsbench, {})
+    calls = []
+
+    def build_fails_once(command):
+        calls.append(command)
+        job_dir = adapter.config.jobs_dir / _value_after(command, "--job-name")[0]
+        if len(calls) == 1:
+            error = "RuntimeError: Docker compose command failed"
+            _write_rollout(job_dir, "a", reward=None, error=error, n_tool_calls=0, error_category="other")
+        else:
+            _write_rollout(job_dir, "a", reward=1.0)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    adapter._runner = build_fails_once
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    assert len(calls) == 2
+    assert result.scores == [1.0]
+
+
+def test_sandbox_failure_that_repeats_scores_zero_with_its_error(tmp_path, skillsbench):
+    error = "ExecTimeoutError: Command timed out after 10 seconds"
+    rollouts = {"a": {"reward": None, "error": error, "n_tool_calls": 0, "error_category": "infra_failure"}}
+    adapter, bench = _adapter(tmp_path, skillsbench, rollouts)
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    assert len(bench.commands) == 2
+    assert result.scores == [0.0]
+    assert result.outputs[0]["rollout_dir"] == ""
+    assert "could not start task 'a'" in result.outputs[0]["error"]
+    assert "infra_failure" in result.outputs[0]["error"] and error in result.outputs[0]["error"]
+
+
+@pytest.mark.parametrize(
+    "rollout",
+    [
+        # The agent worked, then the run failed: a retry would give it a second chance.
+        {"reward": None, "error": "Process closed stdout (rc=137)", "n_tool_calls": 17},
+        # The model answered without a tool call.
+        {"reward": None, "error": "verifier crashed", "n_tool_calls": 0, "agent_result": {"n_input_tokens": 900}},
+        # A scored trial is final, even with no tool calls.
+        {"reward": 0.0, "n_tool_calls": 0},
+    ],
+)
+def test_trial_after_the_agent_started_is_not_retried(tmp_path, skillsbench, rollout):
+    adapter, bench = _adapter(tmp_path, skillsbench, {"a": rollout})
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    assert len(bench.commands) == 1
+    assert result.outputs[0]["rollout_dir"] != ""
+
+
+def test_out_of_memory_kill_is_named_in_the_error(tmp_path, skillsbench):
+    rollout = {
+        "reward": None,
+        "error": "Process closed stdout (rc=137)",
+        "transport_error_info": {"oom_kills": 1},
+    }
+    adapter, _ = _adapter(
+        tmp_path, skillsbench, {"a": rollout, "b": {"reward": 0.0, "transport_error_info": {"oom_kills": 2}}}
+    )
+    result = adapter.evaluate([{"task_id": "a"}, {"task_id": "b"}], {"instruction": "x"}, capture_traces=True)
+    note = "The sandbox ran out of memory: the kernel killed a process at the task's memory limit."
+    assert result.outputs[0]["error"] == f"Process closed stdout (rc=137)\n{note}"
+    assert result.outputs[1]["error"] == note
+    assert result.trajectories is not None and result.trajectories[0]["error"] == result.outputs[0]["error"]
 
 
 def test_no_retries_when_disabled(tmp_path, skillsbench):

@@ -197,7 +197,8 @@ def render_skill_listing(skills: Sequence[Skill], budget_chars: int, description
         path = f"{SKILLS_SANDBOX_DIR}/{skill.name}/SKILL.md"
         description = " ".join(skill.description.split())
         if len(description) > description_chars:
-            description = description[: max(description_chars - 3, 0)].rstrip() + "..."
+            cut = description_chars - 3
+            description = description[:cut].rstrip() + "..." if cut > 0 else description[: max(description_chars, 0)]
         short = f"- {skill.name} ({path})"
         full = f"- {skill.name}: {description} ({path})" if description else short
         # Keep room for the note about the skills after this one.
@@ -382,6 +383,17 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
             if skills_dir is not None:
                 for skill in group.skills:
                     shutil.copytree(skill.path, skills_dir / skill.name)
+                # BenchFlow's own with-skill mode mounts the whole bundled folder, so also copy the
+                # files next to the skills (for example a shared reference.md) from each source task.
+                for root in dict.fromkeys(skill.path.parent for skill in group.skills):
+                    for item in sorted(root.iterdir()):
+                        target = skills_dir / item.name
+                        if (item / "SKILL.md").is_file() or target.exists():
+                            continue
+                        if item.is_dir():
+                            shutil.copytree(item, target)
+                        else:
+                            shutil.copy2(item, target)
             listing = render_skill_listing(
                 group.skills, self.config.skills_budget_chars, self.config.skill_description_chars
             )
@@ -507,9 +519,8 @@ def _elapsed_seconds(result: Mapping[str, Any]) -> float:
 def _read_description(skill_md: Path) -> str:
     """Read the ``description`` field of a SKILL.md YAML frontmatter block.
 
-    Handles one-line values (plain, single-quoted or double-quoted), folded
-    (``>``) and literal (``|``) blocks, and plain values that continue on
-    indented lines. Line breaks become spaces, because the listing joins them.
+    Handles plain, single-quoted and double-quoted values (also when they
+    continue on indented lines), and folded (``>``) and literal (``|``) blocks. Line breaks become spaces, because the listing joins them.
     """
     lines = skill_md.read_text(errors="replace").splitlines()
     if not lines or lines[0].strip() != "---":
@@ -523,13 +534,6 @@ def _read_description(skill_md: Path) -> str:
         if not line.startswith("description:"):
             continue
         value = line.partition(":")[2].strip()
-        if len(value) >= 2 and value[0] == value[-1] == '"':
-            try:
-                return str(json.loads(value))
-            except json.JSONDecodeError:
-                return value[1:-1]
-        if len(value) >= 2 and value[0] == value[-1] == "'":
-            return value[1:-1].replace("''", "'")
         continuation = []
         for next_line in frontmatter[index + 1 :]:
             if next_line.strip() and not next_line[:1].isspace():
@@ -537,8 +541,24 @@ def _read_description(skill_md: Path) -> str:
             continuation.append(next_line.strip())
         if value[:1] in (">", "|"):
             value = ""
-        return " ".join(part for part in (value, *continuation) if part)
+        quoted = value[:1] in ('"', "'")
+        if quoted and len(value) >= 2 and value[-1] == value[0]:
+            return _unquote(value)
+        value = " ".join(part for part in (value, *continuation) if part)
+        return _unquote(value) if quoted else value
     return ""
+
+
+def _unquote(value: str) -> str:
+    """Remove the YAML quotes around a value, if it has matching ones."""
+    if len(value) < 2 or value[0] != value[-1] or value[0] not in ('"', "'"):
+        return value
+    if value[0] == "'":
+        return value[1:-1].replace("''", "'")
+    try:
+        return str(json.loads(value))
+    except json.JSONDecodeError:
+        return value[1:-1]
 
 
 def _read_task_prompt(rollout_dir: Path) -> str:

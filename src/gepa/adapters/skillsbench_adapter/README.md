@@ -16,7 +16,7 @@ The candidate has two components:
 
 The agent gets a listing of `- name: description (/skills/<name>/SKILL.md)`
 lines, in list order, and reads a `SKILL.md` file only when it needs it. Each
-description is cut to `description_chars`. The listing stays within
+description is cut to `skill_description_chars`. The listing stays within
 `skills_budget_chars`: a skill that does not fit with its description is listed
 by name and path only. When no line fits, a note gives the number of skills
 that are not listed. A skill that comes from another task is labeled `name (from task)`

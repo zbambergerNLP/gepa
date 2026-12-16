@@ -77,6 +77,7 @@ class FakeBench:
         self.rollouts = rollouts
         self.commands = []
         self.mounted = {}
+        self.files = {}
 
     def __call__(self, command):
         self.commands.append(command)
@@ -86,6 +87,7 @@ class FakeBench:
                 self.mounted[task_id] = {
                     p.parent.name: p.read_text() for p in sorted(Path(skills_dir).glob("*/SKILL.md"))
                 }
+                self.files[task_id] = sorted(p.name for p in Path(skills_dir).iterdir())
         for task_id in _value_after(command, "--include"):
             if task_id in self.rollouts:
                 _write_rollout(job_dir, task_id, **self.rollouts[task_id])
@@ -125,6 +127,8 @@ def test_instruction_only_candidate_keeps_each_task_skills(tmp_path, skillsbench
     assert "- beta: Beta: quoted, with a colon. (/skills/beta/SKILL.md)" in extra
     assert bench.mounted["a"] == {"alpha": bench.mounted["a"]["alpha"], "beta": bench.mounted["a"]["beta"]}
     assert "Alpha from b." in bench.mounted["b"]["alpha"]
+    # Like BenchFlow's own with-skill mode, files next to the skills are mounted too.
+    assert bench.files["a"] == ["README.md", "alpha", "beta"]
 
     no_skills = bench.command_for("c")
     assert _value_after(no_skills, "--skill-mode") == ["no-skill"]
@@ -197,6 +201,9 @@ def test_listing_respects_description_and_total_budgets():
     listing = render_skill_listing(skills, budget_chars=10_000, description_chars=10)
     assert "- one: xxxxxxx... (/skills/one/SKILL.md)" in listing
     assert "- three (/skills/three/SKILL.md)" in listing
+    # A cut shorter than the ellipsis never gives a longer description.
+    assert "- one: x (/skills/one/SKILL.md)" in render_skill_listing(skills[:1], 10_000, 1)
+    assert "- one (/skills/one/SKILL.md)" in render_skill_listing(skills[:1], 10_000, 0)
 
     # Every budget gives a listing within the budget, with the skills in order.
     header = len(render_skill_listing(skills[:1], 10_000, 10).rsplit("\n", 1)[0])
@@ -223,6 +230,8 @@ def test_listing_respects_description_and_total_budgets():
         ("description: |-\n  Literal text.\n\n  Second part.", "Literal text. Second part."),
         ("description: Plain text\n  that continues.\nlicense: MIT", "Plain text that continues."),
         ("description: 'It''s quoted.'", "It's quoted."),
+        ('description: "Double\n  quoted."\nname: x', "Double quoted."),
+        ("description: 'Single\n  quoted.'", "Single quoted."),
         ("name: x", ""),
     ],
 )

@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import hmac
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from examples.common.react_v2 import resolve_template_family, structured_prompt
 from examples.skillsbench.benchmark_settings import (
     DEFAULT_MODEL,
     DEFAULT_SKILLSBENCH_ROOT,
+    EXCLUDED_TASKS,
     HARNESS_VERSION,
     METRIC_NAME,
     SEED_INSTRUCTION,
@@ -46,6 +48,7 @@ DEEPINFRA_OPENAI_BASE = "https://api.deepinfra.com/v1/openai"
 OPENHANDS_AGENT_ENV = {
     DEEPSEEK_V4_1_FLASH_1214_MODEL: {"LLM_BASE_URL": DEEPINFRA_OPENAI_BASE, "LLM_REASONING_EFFORT": "high"}
 }
+RESTRICTED_WEB_MODELS_ENV = "BENCHFLOW_RESTRICTED_WEB_MODELS"
 AGENT_SAMPLING = "provider defaults: BenchFlow sends the agent no temperature, top_p, seed or max_tokens"
 
 
@@ -87,6 +90,20 @@ def bench_model(model: str) -> str:
 def agent_env(args: argparse.Namespace, models: BenchmarkModels) -> dict[str, str]:
     """Return the environment variables that carry the agent's model settings."""
     return dict(OPENHANDS_AGENT_ENV.get(models.solver_model, {})) if args.agent == "openhands" else {}
+
+
+def allow_restricted_web_model(model: str) -> None:
+    """Let BenchFlow run tasks that restrict web access with a DeepInfra agent model.
+
+    BenchFlow refuses such tasks for a model that is not on its first-party list, because it cannot
+    confirm that the provider has no hosted web search. DeepInfra's OpenAI-compatible API has no hosted
+    web search or retrieval, so the model goes into BENCHFLOW_RESTRICTED_WEB_MODELS. The bench
+    subprocess inherits it, and BenchFlow records the override in each job's config.json.
+    """
+    # BenchFlow splits the value on commas and whitespace.
+    current = [name for name in re.split(r"[,\s]+", os.environ.get(RESTRICTED_WEB_MODELS_ENV, "")) if name]
+    if model not in current:
+        os.environ[RESTRICTED_WEB_MODELS_ENV] = ",".join([*current, model])
 
 
 def configure_models(args: argparse.Namespace, models: BenchmarkModels) -> BenchmarkModels:
@@ -161,6 +178,10 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
     check_deepinfra_agent(args, models)
     scripted = args.agent in SCRIPTED_AGENTS
     env = {} if scripted else agent_env(args, models)
+    deepinfra_agent = args.agent == "openhands" and models.solver_model.startswith("deepinfra/")
+    restricted_web_model = bench_model(models.solver_model) if deepinfra_agent else None
+    if restricted_web_model:
+        allow_restricted_web_model(restricted_web_model)
     adapter = SkillsBenchAdapter(
         SkillsBenchConfig(
             agent=args.agent,
@@ -177,7 +198,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
         )
     )
     task_ids = sorted(task for task in adapter.library.task_skills if (adapter.tasks_dir / task / "task.md").is_file())
-    splits = split_tasks(task_ids)
+    splits = {split: [t for t in ids if t not in EXCLUDED_TASKS] for split, ids in split_tasks(task_ids).items()}
     records: dict[str, list[dict[str, Any]]] = {
         split: [
             {"id": "skillsbench:" + task_id, "task_id": task_id, "split": split, "source_ref": SKILLSBENCH_COMMIT}
@@ -199,6 +220,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
             "split_policy": SPLIT_POLICY,
             "split_seed": SPLIT_SEED,
             "splits": splits,
+            "excluded_tasks": {task: EXCLUDED_TASKS[task] for task in task_ids if task in EXCLUDED_TASKS},
             "skill_count": len(adapter.library.skills),
         },
         runtime={
@@ -208,6 +230,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
             "bench_model": None if scripted else bench_model(models.solver_model),
             "agent_env": env,
             "agent_sampling": None if scripted else AGENT_SAMPLING,
+            "restricted_web_model": restricted_web_model,
             "sandbox": args.sandbox,
             # Upper bound: each distinct skill set is its own job, so with @task every job has one trial.
             "max_trials_per_job": args.max_workers,

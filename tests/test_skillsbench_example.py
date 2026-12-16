@@ -1,4 +1,5 @@
 import importlib
+import os
 import random
 from dataclasses import replace
 from pathlib import Path
@@ -28,6 +29,9 @@ def harness(tmp_path, monkeypatch):
     # BenchFlow sends the agent requests to DeepInfra with OPENAI_API_KEY, so both hold the same test key.
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BENCHFLOW_DOTENV_PATH", raising=False)
+    # setenv first, so the teardown removes what build_benchmark adds.
+    monkeypatch.setenv("BENCHFLOW_RESTRICTED_WEB_MODELS", "")
+    monkeypatch.delenv("BENCHFLOW_RESTRICTED_WEB_MODELS")
     monkeypatch.setenv("DEEPINFRA_API_KEY", "test-deepinfra-key")
     monkeypatch.setenv("OPENAI_API_KEY", "test-deepinfra-key")
     root = tmp_path / "skillsbench"
@@ -83,6 +87,48 @@ def test_definition_has_both_components_and_only_real_tasks(harness):
     records = definition.trainset + definition.valset + definition.testset
     assert sorted(r["task_id"] for r in records) == list("abcde")
     assert definition.source["splits"] == skillsbench.split_tasks(list("abcde"))
+
+
+def test_excluded_tasks_leave_their_split_and_the_rest_keep_theirs(harness, monkeypatch):
+    build, _ = harness
+    monkeypatch.setattr(skillsbench, "EXCLUDED_TASKS", {"b": "broken image", "z": "not in the checkout"})
+    definition = build()
+    full = skillsbench.split_tasks(list("abcde"))
+    assert definition.source["splits"] == {split: [t for t in ids if t != "b"] for split, ids in full.items()}
+    records = definition.trainset + definition.valset + definition.testset
+    assert sorted(r["task_id"] for r in records) == list("acde")
+    # Only the exclusions that touch this checkout go into the run contract.
+    assert definition.source["excluded_tasks"] == {"b": "broken image"}
+
+
+def test_shipped_exclusions_name_real_reasons():
+    assert skillsbench.EXCLUDED_TASKS
+    assert all(isinstance(reason, str) and reason for reason in skillsbench.EXCLUDED_TASKS.values())
+
+
+def test_deepinfra_agent_may_run_restricted_web_tasks(harness, monkeypatch):
+    build, _ = harness
+    definition = build()
+    assert definition.runtime["restricted_web_model"] == BENCH_1214_MODEL
+    assert os.environ["BENCHFLOW_RESTRICTED_WEB_MODELS"] == BENCH_1214_MODEL
+    # A second build and an operator's own entries keep one copy of each model.
+    monkeypatch.setenv("BENCHFLOW_RESTRICTED_WEB_MODELS", "openai/other," + BENCH_1214_MODEL)
+    build()
+    assert os.environ["BENCHFLOW_RESTRICTED_WEB_MODELS"] == "openai/other," + BENCH_1214_MODEL
+    monkeypatch.setenv("BENCHFLOW_RESTRICTED_WEB_MODELS", "openai/other")
+    build()
+    assert os.environ["BENCHFLOW_RESTRICTED_WEB_MODELS"] == "openai/other," + BENCH_1214_MODEL
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [("--model", QWEN3_8_27B_MODEL, "--reflection-model", QWEN3_8_27B_MODEL), ("--agent", "oracle")],
+)
+def test_other_agents_get_no_restricted_web_override(harness, extra):
+    build, _ = harness
+    definition = build(*extra)
+    assert definition.runtime["restricted_web_model"] is None
+    assert "BENCHFLOW_RESTRICTED_WEB_MODELS" not in os.environ
 
 
 def test_default_agent_and_proposer_use_deepseek_1214(harness):

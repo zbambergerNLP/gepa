@@ -11,6 +11,20 @@ HARNESS_VERSION = "skillsbench-benchflow-v1"
 SPLIT_POLICY = "sha256-v1-task-id-60-20-20"
 SPLIT_SEED = 0
 SPLIT_FRACTIONS = {"train": 0.6, "val": 0.2}
+# Tasks that cannot run in this harness. They leave their split after the split, so every other task keeps its split.
+EXCLUDED_TASKS = {
+    "drone-planning-control": (
+        "its docker-compose.yaml sets network_mode, so BenchFlow cannot block the cloud metadata endpoints "
+        "and refuses to start the sandbox"
+    ),
+    "flink-query": "its Dockerfile downloads Flink 1.20.3 from dlcdn.apache.org, which returns 404",
+    "glm-lake-mendota": (
+        "its image is x86_64 only; on an arm64 host the OpenHands install needs a Rust build, which fails"
+    ),
+    "python-scala-translation": (
+        "its Dockerfile runs an x86_64 coursier binary, which fails under Rosetta on an arm64 host"
+    ),
+}
 TEST_REPETITIONS = 3
 METRIC_NAME = "pass_at_1"
 SKILL_LIST_KIND = "skill_list"

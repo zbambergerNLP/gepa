@@ -60,11 +60,17 @@ serves that revision.
 The two roles get different settings:
 
 - The OpenHands agent gets the model and reasoning effort `high`. BenchFlow
-  sends only `--model` and `--agent-env LLM_REASONING_EFFORT=high`, because
-  OpenHands takes no BenchFlow effort option. The agent does not get a
-  temperature, top-p, seed or output limit, so the provider defaults apply.
-  The run identity records an empty solver `kwargs` and the agent environment
-  in `runtime.agent_env`.
+  has no DeepInfra provider, so the entrypoint gives BenchFlow
+  `--model openai/deepseek-ai/DeepSeek-V4.1-Flash-1214` and
+  `--agent-env LLM_BASE_URL=https://api.deepinfra.com/v1/openai`. The agent
+  then calls DeepInfra's OpenAI-compatible API. The effort goes through
+  `--agent-env LLM_REASONING_EFFORT=high`, because OpenHands takes no
+  BenchFlow effort option. OpenHands sends it as a top-level
+  `reasoning_effort: "high"` field. No live call verified how DeepInfra
+  handles it. The agent does not get a temperature, top-p, seed or output
+  limit, so the provider defaults apply. The run identity records an empty
+  solver `kwargs`, the BenchFlow model ID in `runtime.bench_model` and the
+  agent environment in `runtime.agent_env`.
 - The proposer gets the full DeepSeek-V4.1-Flash settings: temperature 1.0,
   top-p 0.95, `max_tokens` 131072 and seed 0. Thinking on and reasoning
   effort 75 are requested through `chat_template_kwargs`. No live call
@@ -79,17 +85,23 @@ here, give `--model hosted_vllm/Qwen/Qwen3.8-27B` and
 ## Run
 
 Install BenchFlow 0.10.5 so that `bench` is on the `PATH`, and start Docker.
-The OpenHands agent reads `LLM_MODEL`, `LLM_API_KEY` and `LLM_BASE_URL`.
 
-To run against DeepInfra, set the key for both roles. The proposer uses
-LiteLLM's DeepInfra provider, which reads `DEEPINFRA_API_KEY`. The agent reads
-the `LLM_*` variables:
+The two roles read the DeepInfra key from different variables:
+
+- The proposer uses LiteLLM's DeepInfra provider, which reads
+  `DEEPINFRA_API_KEY`.
+- BenchFlow sends the agent traffic on its `openai/` route, which reads
+  `OPENAI_API_KEY`. Give BenchFlow the DeepInfra key in that variable.
 
 ```bash
 export DEEPINFRA_API_KEY=...
-export LLM_API_KEY="$DEEPINFRA_API_KEY"
-export LLM_BASE_URL=https://api.deepinfra.com/v1/openai
+OPENAI_API_KEY="$DEEPINFRA_API_KEY" uv run python -m examples.skillsbench.main ...
 ```
+
+Warning: BenchFlow sends the agent requests with the value of
+`OPENAI_API_KEY`. Set it to the DeepInfra key, not an OpenAI key. BenchFlow
+does not pass an exported `LLM_API_KEY` or `LLM_BASE_URL` to the agent, so do
+not use them. The entrypoint sets the base URL itself.
 
 You do not need `--api-base`. LiteLLM's DeepInfra provider drops `seed` by
 default, so the proposer settings allow it explicitly and the request carries
@@ -115,7 +127,7 @@ uv run python -m examples.skillsbench.main --mode baseline --agent oracle --test
 An optimization run (this calls paid models):
 
 ```bash
-uv run python -m examples.skillsbench.main --mode optimize --allow-api-calls --module-selector round_robin
+OPENAI_API_KEY="$DEEPINFRA_API_KEY" uv run python -m examples.skillsbench.main --mode optimize --allow-api-calls --module-selector round_robin
 ```
 
 `--max-workers` sets the trials in one BenchFlow job. `--parallel-jobs` sets

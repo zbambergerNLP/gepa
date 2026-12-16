@@ -18,6 +18,9 @@ from gepa.core.adapter import EvaluationBatch
 from gepa.strategies.forest_constants import BROAD_EDIT_TOOL_SET
 from tests.test_skillsbench_adapter import FakeBench, _make_skillsbench, _value_after
 
+BENCH_1214_MODEL = "openai/deepseek-ai/DeepSeek-V4.1-Flash-1214"
+AGENT_ENV_1214 = {"LLM_BASE_URL": "https://api.deepinfra.com/v1/openai", "LLM_REASONING_EFFORT": "high"}
+
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
@@ -88,16 +91,23 @@ def test_default_agent_and_proposer_use_deepseek_1214(harness):
     assert definition.runtime["agent_model"] == DEEPSEEK_V4_1_FLASH_1214_MODEL
     record = (definition.trainset + definition.valset + definition.testset)[0]
     definition.adapter.evaluate([record], definition.seed_candidate)
-    assert _value_after(bench.commands[0], "--model") == [DEEPSEEK_V4_1_FLASH_1214_MODEL]
+    # BenchFlow has no deepinfra provider: the agent uses DeepInfra's OpenAI-compatible API.
+    assert _value_after(bench.commands[0], "--model") == [BENCH_1214_MODEL]
+    assert not any(arg.startswith("deepinfra/") for arg in bench.commands[0])
+    assert definition.runtime["bench_model"] == BENCH_1214_MODEL
     # OpenHands has no BenchFlow effort option; it reads its own LLM_REASONING_EFFORT setting.
-    assert _value_after(bench.commands[0], "--agent-env") == ["LLM_REASONING_EFFORT=high"]
-    assert definition.runtime["agent_env"] == {"LLM_REASONING_EFFORT": "high"}
+    assert sorted(_value_after(bench.commands[0], "--agent-env")) == [
+        "LLM_BASE_URL=https://api.deepinfra.com/v1/openai",
+        "LLM_REASONING_EFFORT=high",
+    ]
+    assert definition.runtime["agent_env"] == AGENT_ENV_1214
 
 
 def test_other_agent_models_get_no_agent_env(harness):
     build, bench = harness
     definition = build("--model", QWEN3_8_27B_MODEL, "--reflection-model", DEEPSEEK_V4_1_FLASH_MODEL)
     assert definition.runtime["agent_env"] == {}
+    assert definition.runtime["bench_model"] == QWEN3_8_27B_MODEL
     record = (definition.trainset + definition.valset + definition.testset)[0]
     definition.adapter.evaluate([record], definition.seed_candidate)
     assert "--agent-env" not in bench.commands[0]
@@ -118,7 +128,8 @@ def test_run_contract_records_only_what_the_agent_gets(harness, monkeypatch):
     assert solver["model"] == DEEPSEEK_V4_1_FLASH_1214_MODEL
     # No temperature, top_p, seed or chat-template settings reach the OpenHands agent.
     assert solver["kwargs"] == {}
-    assert seen["identity"]["runtime"]["agent_env"] == {"LLM_REASONING_EFFORT": "high"}
+    assert seen["identity"]["runtime"]["agent_env"] == AGENT_ENV_1214
+    assert seen["identity"]["runtime"]["bench_model"] == BENCH_1214_MODEL
     assert "provider defaults" in seen["identity"]["runtime"]["agent_sampling"]
     # The proposer still gets the full settings, including the seed it now sends.
     proposer = seen["models"].proposer_kwargs
@@ -283,3 +294,9 @@ def test_forest_strategy_accepts_the_seed_with_its_skill_list(harness, level):
     )
     strategy.validate_candidate(definition.seed_candidate)
     strategy.validate_candidate({**definition.seed_candidate, "skills": "- gamma\n- alpha"})
+
+
+def test_bench_model_maps_only_deepinfra_routes():
+    assert skillsbench.bench_model(DEEPSEEK_V4_1_FLASH_1214_MODEL) == BENCH_1214_MODEL
+    assert skillsbench.bench_model(QWEN3_8_27B_MODEL) == QWEN3_8_27B_MODEL
+    assert skillsbench.bench_model("openai/gpt-5-mini") == "openai/gpt-5-mini"

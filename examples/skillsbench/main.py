@@ -34,9 +34,13 @@ from gepa.adapters.skillsbench_adapter.skillsbench_adapter import SKILLS_COMPONE
 from gepa.strategies.document_template import VerbatimPromptTemplate
 
 COMPONENT = "instruction"
+DEEPINFRA_OPENAI_BASE = "https://api.deepinfra.com/v1/openai"
 # BenchFlow sends OpenHands only --model and --agent-env. OpenHands takes no ACP effort option, so the
-# reasoning effort goes through its own LLM_REASONING_EFFORT setting.
-OPENHANDS_AGENT_ENV = {DEEPSEEK_V4_1_FLASH_1214_MODEL: {"LLM_REASONING_EFFORT": "high"}}
+# reasoning effort goes through its own LLM_REASONING_EFFORT setting. BenchFlow has no deepinfra
+# provider and does not pass an inherited LLM_BASE_URL, so the DeepInfra base URL goes here too.
+OPENHANDS_AGENT_ENV = {
+    DEEPSEEK_V4_1_FLASH_1214_MODEL: {"LLM_BASE_URL": DEEPINFRA_OPENAI_BASE, "LLM_REASONING_EFFORT": "high"}
+}
 AGENT_SAMPLING = "provider defaults: BenchFlow sends the agent no temperature, top_p, seed or max_tokens"
 
 
@@ -59,6 +63,16 @@ def split_tasks(task_ids: list[str]) -> dict[str, list[str]]:
     train_end = int(len(ordered) * SPLIT_FRACTIONS["train"])
     val_end = train_end + int(len(ordered) * SPLIT_FRACTIONS["val"])
     return {"train": ordered[:train_end], "val": ordered[train_end:val_end], "test": ordered[val_end:]}
+
+
+def bench_model(model: str) -> str:
+    """Return the model ID that BenchFlow gets for a solver model.
+
+    BenchFlow has no deepinfra provider. A ``deepinfra/X`` model goes to DeepInfra's
+    OpenAI-compatible API as ``openai/X``, with the base URL in the agent environment.
+    """
+    prefix = "deepinfra/"
+    return "openai/" + model[len(prefix) :] if model.startswith(prefix) else model
 
 
 def agent_env(args: argparse.Namespace, models: BenchmarkModels) -> dict[str, str]:
@@ -85,7 +99,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
     adapter = SkillsBenchAdapter(
         SkillsBenchConfig(
             agent=args.agent,
-            model=None if oracle else models.solver_model,
+            model=None if oracle else bench_model(models.solver_model),
             jobs_dir=args.jobs_dir or args.run_dir / "benchflow",
             skillsbench_root=args.skillsbench_root,
             sandbox=args.sandbox,
@@ -126,6 +140,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
             "harness": HARNESS_VERSION,
             "agent": args.agent,
             "agent_model": None if oracle else models.solver_model,
+            "bench_model": None if oracle else bench_model(models.solver_model),
             "agent_env": env,
             "agent_sampling": None if oracle else AGENT_SAMPLING,
             "sandbox": args.sandbox,

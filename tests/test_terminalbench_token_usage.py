@@ -8,6 +8,7 @@ import litellm
 import pytest
 
 from examples.common.experiment_models import (
+    DEEPSEEK_V4_1_FLASH_1214_MODEL,
     EXPERIMENT_MODELS,
     experiment_decoding,
     experiment_model_info,
@@ -140,3 +141,9 @@ def test_optimizer_usage_records_live_responses_once_and_excludes_journal_replay
     assert all(record["completion_tokens"] is None for record in records[:failures])
     totals = summarize_usage([path])["models"][model]["task_agent"]
     assert totals["completion_tokens"] == 32_868 and totals["errors"] == failures + 1
+
+
+def test_terminalbench_rejects_a_hosted_model() -> None:
+    """Fail with a clear error, not an assert, for a model with no local vLLM metadata."""
+    with pytest.raises(ValueError, match="does not support hosted models"):
+        terminalbench_model_info(DEEPSEEK_V4_1_FLASH_1214_MODEL)

@@ -37,8 +37,9 @@ DEEPSEEK_V4_1_FLASH_MODEL_INFO = {
     "input_cost_per_token": 0.0,
     "output_cost_per_token": 0.0,
 }
-# The 1214 checkpoint is a SkillsBench-only arm served by DeepInfra. It is not
-# in EXPERIMENT_MODELS, so the local vLLM benchmarks keep their two-model matrix.
+# The 1214 checkpoint is served by DeepInfra. Any benchmark accepts it as a homogeneous hosted arm,
+# but only SkillsBench uses it by default. It is not in EXPERIMENT_MODELS, so the local vLLM
+# benchmarks keep their two-model matrix.
 DEEPSEEK_V4_1_FLASH_1214_REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 DEEPSEEK_V4_1_FLASH_1214_MODEL = f"deepinfra/{DEEPSEEK_V4_1_FLASH_1214_REPO}"
 # DeepInfra serves its own (fp8) copy and does not publish a checkpoint revision, so runs record the

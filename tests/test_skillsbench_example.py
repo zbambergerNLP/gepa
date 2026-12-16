@@ -387,3 +387,33 @@ def test_deepinfra_agent_refuses_a_dotenv_redirect(harness, tmp_path):
         build()
     assert "secret-dotenv-value" not in str(error.value)
     assert not bench.commands
+
+
+class _StopOptimizeError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("condition", ["vanilla", "counterfactual", "react_v2", "react_v2_random"])
+def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch, condition):
+    build, _ = harness
+    seen = {}
+
+    def capture(**kwargs):
+        seen.update(kwargs)
+        raise _StopOptimizeError
+
+    monkeypatch.setattr(benchmark_runner, "optimize", capture)
+    with pytest.raises(_StopOptimizeError):
+        skillsbench.main([*build.argv, "--mode", "optimize", "--condition", condition, "--max-metric-calls", "10"])
+    contract = next((Path(build.argv[1]) / condition).glob("benchmark-run-contract.json")).read_text()
+    if condition in {"vanilla", "counterfactual"}:
+        template = seen["reflection_prompt_template"]
+        assert set(template) == {"skills"}
+        assert "<curr_param>" in template["skills"] and "<side_info>" in template["skills"]
+        assert "library_skills" in template["skills"]
+        assert "reflection_prompt_templates" in contract
+        assert ("custom_direction_sha256" in contract) == (condition == "counterfactual")
+    else:
+        # FOREST strategies write their own prompts, so the run contract stays as before.
+        assert seen["reflection_prompt_template"] is None
+        assert "reflection_prompt_templates" not in contract

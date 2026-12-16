@@ -25,6 +25,7 @@ from examples.skillsbench.benchmark_settings import (
     METRIC_NAME,
     SEED_INSTRUCTION,
     SKILL_LIST_KIND,
+    SKILL_LIST_REFLECTION_PROMPT,
     SPLIT_FRACTIONS,
     SPLIT_POLICY,
     SPLIT_SEED,
@@ -222,6 +223,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
         test_repetitions=TEST_REPETITIONS,
         component_kinds={COMPONENT: "system_prompt", SKILLS_COMPONENT: SKILL_LIST_KIND},
         templates={SKILL_LIST_KIND: VerbatimPromptTemplate()},
+        reflection_prompt_templates={SKILLS_COMPONENT: SKILL_LIST_REFLECTION_PROMPT},
     )
 
 

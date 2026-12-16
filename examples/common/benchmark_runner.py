@@ -569,6 +569,8 @@ def _run_condition_locked(
     proposer_identity_kwargs = deepcopy(models.proposer_kwargs)
     if definition.runtime.get("task_continuation") and "api_base" in proposer_identity_kwargs:
         proposer_identity_kwargs["api_base"] = stable_api_base_identity(proposer_identity_kwargs["api_base"])
+    # FOREST strategies write their own prompts. The other conditions render these per-component templates.
+    reflection_templates = {} if condition in FOREST_CONDITIONS else definition.reflection_prompt_templates
     contract = {
         "schema_version": 2,
         "identity": identity,
@@ -603,7 +605,12 @@ def _run_condition_locked(
                 if settings["stateless_action_selection"]
                 else None
             ),
-            **({"counterfactual_policy": counterfactual_policy_contract()} if condition == "counterfactual" else {}),
+            **(
+                {"counterfactual_policy": counterfactual_policy_contract(custom_templates=bool(reflection_templates))}
+                if condition == "counterfactual"
+                else {}
+            ),
+            **({"reflection_prompt_templates": reflection_templates} if reflection_templates else {}),
         },
     }
     ensure_contract(directory, RUN_CONTRACT_FILENAME, contract)
@@ -697,6 +704,7 @@ def _run_condition_locked(
             callbacks=callbacks or None,
             reflection_lm=LM(models.proposer_model, **proposer_kwargs),
             reflection_strategy=strategy,
+            reflection_prompt_template=reflection_templates or None,
             action_selector=cast(ActionSelector[StatelessActionConstraint] | None, action_selector),
             candidate_selection_strategy=settings["candidate_selection"],
             frontier_type=settings["frontier_type"],

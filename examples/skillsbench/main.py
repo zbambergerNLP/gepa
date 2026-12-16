@@ -15,6 +15,7 @@ from examples.common.benchmark_runner import run_cli
 from examples.common.benchmark_types import BenchmarkDefinition, BenchmarkModels
 from examples.common.react_v2 import resolve_template_family, structured_prompt
 from examples.skillsbench.benchmark_settings import (
+    DEFAULT_MODEL,
     DEFAULT_SKILLSBENCH_ROOT,
     HARNESS_VERSION,
     METRIC_NAME,
@@ -35,6 +36,7 @@ COMPONENT = "instruction"
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the BenchFlow agent, sandbox and SkillsBench checkout settings."""
+    parser.set_defaults(model=DEFAULT_MODEL, reflection_model=DEFAULT_MODEL)
     parser.add_argument("--skillsbench-root", type=Path, default=DEFAULT_SKILLSBENCH_ROOT)
     parser.add_argument("--agent", default="openhands", help="BenchFlow agent, for example openhands or oracle")
     parser.add_argument("--sandbox", default="docker")

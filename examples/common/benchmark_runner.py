@@ -143,6 +143,8 @@ def build_parser(
     parser.add_argument("--wandb-project", default=None, help="Write offline W&B optimization logs")
     parser.add_argument("--wandb-entity", default=None)
     add_arguments(parser)
+    # A benchmark may set its own default pair; the API profile check compares against it.
+    parser.set_defaults(_default_models=(parser.get_default("model"), parser.get_default("reflection_model")))
     return parser
 
 
@@ -160,8 +162,9 @@ def resolve_models(args: argparse.Namespace) -> BenchmarkModels:
             raise ValueError(
                 "Hosted benchmark execution requires --allow-api-calls; use local_api.cli check for connection checks"
             )
+        default_models = getattr(args, "_default_models", (DEFAULT_SOLVER_MODEL, DEFAULT_PROPOSER_MODEL))
         if any((args.api_base, args.solver_api_base, args.reflection_api_base)) or (
-            args.model != DEFAULT_SOLVER_MODEL or args.reflection_model != DEFAULT_PROPOSER_MODEL
+            (args.model, args.reflection_model) != default_models
         ):
             raise ValueError("The API profile owns model and endpoint settings; do not combine model/base overrides")
         if os.environ.get("GEPA_JEV_HANDOFF_DIR"):

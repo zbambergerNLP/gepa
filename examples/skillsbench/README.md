@@ -46,10 +46,37 @@ SkillsBench has no official split. The entrypoint sorts the 87 task IDs by
 SHA-256 of `0:<task_id>` and cuts them 60/20/20: 52 train, 17 validation and
 18 test tasks. The policy name is `sha256-v1-task-id-60-20-20`.
 
+## Model
+
+SkillsBench uses one model for the agent and the proposer. The default is
+`deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214`, the
+[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+checkpoint at revision `1589ebaad349c28fa53ee02584ff0b48c1728522`, served by
+DeepInfra. The request settings are the same as for DeepSeek-V4.1-Flash:
+temperature 1.0, top-p 0.95, thinking on and reasoning effort 75.
+
+This default applies to SkillsBench only. The other benchmarks keep
+Qwen3.8-27B and the older DeepSeek-V4.1-Flash on local vLLM. To use that pair
+here, give `--model hosted_vllm/Qwen/Qwen3.8-27B` and
+`--reflection-model hosted_vllm/deepseek-ai/DeepSeek-V4.1-Flash` with `--api-base`.
+
 ## Run
 
 Install BenchFlow 0.10.5 so that `bench` is on the `PATH`, and start Docker.
 The OpenHands agent reads `LLM_MODEL`, `LLM_API_KEY` and `LLM_BASE_URL`.
+
+To run against DeepInfra, set the key for both roles. The proposer uses
+LiteLLM's DeepInfra provider, which reads `DEEPINFRA_API_KEY`. The agent reads
+the `LLM_*` variables:
+
+```bash
+export DEEPINFRA_API_KEY=...
+export LLM_API_KEY="$DEEPINFRA_API_KEY"
+export LLM_BASE_URL=https://api.deepinfra.com/v1/openai
+```
+
+You do not need `--api-base`. LiteLLM's DeepInfra provider does not send the
+request `seed`, so the proposer runs without one.
 
 A free check with the reference solutions (no model calls):
 

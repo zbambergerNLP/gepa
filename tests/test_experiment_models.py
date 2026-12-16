@@ -8,12 +8,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from examples.common.experiment_models import (
+    DEEPSEEK_V4_1_FLASH_1214_MODEL,
+    DEEPSEEK_V4_1_FLASH_1214_REVISION,
     DEEPSEEK_V4_1_FLASH_MODEL,
     DEEPSEEK_V4_1_FLASH_MODEL_INFO,
     DEEPSEEK_V4_1_FLASH_REVISION,
     EXPERIMENT_MODELS,
+    DEFAULT_PROPOSER_MODEL,
+    DEFAULT_SOLVER_MODEL,
     QWEN3_8_27B_MODEL,
     experiment_decoding,
+    experiment_model_info,
     experiment_model_version,
     experiment_request_overrides,
     validate_experiment_model_pair,
@@ -108,3 +113,23 @@ def test_removed_model_routes_cannot_start_or_resume_a_campaign(model: str) -> N
     """Reject the removed GLM arm and the unpinned direct-provider alias."""
     with pytest.raises(ValueError, match="Unsupported experiment model"):
         validate_experiment_model_pair(model, model)
+
+
+def test_deepseek_1214_is_a_separate_deepinfra_arm() -> None:
+    """Add the 1214 checkpoint without changing the old DeepSeek arm or the shared defaults."""
+    assert DEEPSEEK_V4_1_FLASH_1214_MODEL == "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    assert DEEPSEEK_V4_1_FLASH_1214_REVISION == "1589ebaad349c28fa53ee02584ff0b48c1728522"
+    assert experiment_model_version(DEEPSEEK_V4_1_FLASH_1214_MODEL) == DEEPSEEK_V4_1_FLASH_1214_REVISION
+    assert experiment_model_version(DEEPSEEK_V4_1_FLASH_MODEL) == "dba1be0a40aa45a94ad051997016db3960a90277"
+    assert experiment_decoding(DEEPSEEK_V4_1_FLASH_1214_MODEL) == experiment_decoding(DEEPSEEK_V4_1_FLASH_MODEL)
+    for explicit in (False, True):
+        assert experiment_request_overrides(
+            DEEPSEEK_V4_1_FLASH_1214_MODEL, explicit_reasoning=explicit
+        ) == experiment_request_overrides(DEEPSEEK_V4_1_FLASH_MODEL, explicit_reasoning=explicit)
+    validate_experiment_model_pair(DEEPSEEK_V4_1_FLASH_1214_MODEL, DEEPSEEK_V4_1_FLASH_1214_MODEL)
+    with pytest.raises(ValueError, match="same model"):
+        validate_experiment_model_pair(DEEPSEEK_V4_1_FLASH_1214_MODEL, DEEPSEEK_V4_1_FLASH_MODEL)
+    # A hosted route has no local zero-cost metadata, and the local matrix stays two models.
+    assert experiment_model_info(DEEPSEEK_V4_1_FLASH_1214_MODEL) is None
+    assert DEEPSEEK_V4_1_FLASH_1214_MODEL not in EXPERIMENT_MODELS
+    assert (DEFAULT_SOLVER_MODEL, DEFAULT_PROPOSER_MODEL) == (QWEN3_8_27B_MODEL, DEEPSEEK_V4_1_FLASH_MODEL)

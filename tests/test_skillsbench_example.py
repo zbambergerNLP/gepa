@@ -1,9 +1,16 @@
+import importlib
 import random
 from dataclasses import replace
 
 import pytest
 
+from examples.common import benchmark_runner
 from examples.common.benchmark_runner import build_parser, resolve_models, validate_definition
+from examples.common.experiment_models import (
+    DEEPSEEK_V4_1_FLASH_1214_MODEL,
+    DEEPSEEK_V4_1_FLASH_MODEL,
+    QWEN3_8_27B_MODEL,
+)
 from examples.common.react_v2 import build_react_v2_strategy
 from examples.skillsbench import main as skillsbench
 from gepa.adapters.skillsbench_adapter import SkillsBenchAdapter
@@ -57,6 +64,44 @@ def test_definition_has_both_components_and_only_real_tasks(harness):
     records = definition.trainset + definition.valset + definition.testset
     assert sorted(r["task_id"] for r in records) == list("abcde")
     assert definition.source["splits"] == skillsbench.split_tasks(list("abcde"))
+
+
+def test_default_agent_and_proposer_use_deepseek_1214(harness):
+    build, bench = harness
+    args = build_parser("skillsbench", skillsbench.add_arguments).parse_args([])
+    models = resolve_models(args)
+    assert models.solver_model == models.proposer_model == DEEPSEEK_V4_1_FLASH_1214_MODEL
+    assert models.proposer_api_base is None
+    template_kwargs = models.proposer_kwargs["extra_body"]["chat_template_kwargs"]
+    assert template_kwargs == {"thinking": True, "reasoning_effort": 75}
+    definition = build()
+    assert definition.runtime["agent_model"] == DEEPSEEK_V4_1_FLASH_1214_MODEL
+    record = (definition.trainset + definition.valset + definition.testset)[0]
+    definition.adapter.evaluate([record], definition.seed_candidate)
+    assert _value_after(bench.commands[0], "--model") == [DEEPSEEK_V4_1_FLASH_1214_MODEL]
+
+
+@pytest.mark.parametrize("benchmark", ["hotpotqa", "appworld", "taubench", "terminalbench", "obliqbench"])
+def test_other_benchmarks_keep_the_qwen_and_old_deepseek_defaults(benchmark):
+    add_arguments = importlib.import_module(f"examples.{benchmark}.main").add_arguments
+    args = build_parser(benchmark, add_arguments).parse_args([])
+    assert (args.model, args.reflection_model) == (QWEN3_8_27B_MODEL, DEEPSEEK_V4_1_FLASH_MODEL)
+
+
+def test_api_profile_accepts_the_skillsbench_default_pair(tmp_path, monkeypatch):
+    def reached_profile(path):
+        raise RuntimeError("profile reached")
+
+    monkeypatch.setattr(benchmark_runner, "load_profile", reached_profile)
+    parser = build_parser("skillsbench", skillsbench.add_arguments)
+    args = parser.parse_args(["--api-profile", str(tmp_path / "p.json"), "--allow-api-calls"])
+    with pytest.raises(RuntimeError, match="profile reached"):
+        resolve_models(args)
+    args = parser.parse_args(
+        ["--api-profile", str(tmp_path / "p.json"), "--allow-api-calls", "--model", QWEN3_8_27B_MODEL]
+    )
+    with pytest.raises(ValueError, match="API profile owns model"):
+        resolve_models(args)
 
 
 def test_oracle_agent_sends_no_model(harness):

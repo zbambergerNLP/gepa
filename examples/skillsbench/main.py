@@ -1,0 +1,127 @@
+"""Run SkillsBench through the shared GEPA/FOREST benchmark lifecycle.
+
+GEPA edits two components: the agent instruction and the ordered skill list
+that BenchFlow mounts at ``/skills``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+from pathlib import Path
+from typing import Any
+
+from examples.common.benchmark_runner import run_cli
+from examples.common.benchmark_types import BenchmarkDefinition, BenchmarkModels
+from examples.common.react_v2 import resolve_template_family, structured_prompt
+from examples.skillsbench.benchmark_settings import (
+    DEFAULT_SKILLSBENCH_ROOT,
+    HARNESS_VERSION,
+    METRIC_NAME,
+    SEED_INSTRUCTION,
+    SKILL_LIST_KIND,
+    SPLIT_FRACTIONS,
+    SPLIT_POLICY,
+    SPLIT_SEED,
+    TEST_REPETITIONS,
+)
+from examples.skillsbench.shared_adapter import SharedSkillsBenchAdapter
+from gepa.adapters.skillsbench_adapter import SKILLSBENCH_COMMIT, SkillsBenchAdapter, SkillsBenchConfig
+from gepa.adapters.skillsbench_adapter.skillsbench_adapter import SKILLS_COMPONENT, TASK_SKILLS_TOKEN
+from gepa.strategies.document_template import VerbatimPromptTemplate
+
+COMPONENT = "instruction"
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the BenchFlow agent, sandbox and SkillsBench checkout settings."""
+    parser.add_argument("--skillsbench-root", type=Path, default=DEFAULT_SKILLSBENCH_ROOT)
+    parser.add_argument("--agent", default="openhands", help="BenchFlow agent, for example openhands or oracle")
+    parser.add_argument("--sandbox", default="docker")
+    parser.add_argument("--jobs-dir", type=Path, help="Defaults to RUN_DIR/benchflow")
+    parser.add_argument("--bench-executable", default="bench")
+    parser.add_argument("--parallel-jobs", type=int, default=4, help="Most BenchFlow jobs at the same time")
+    parser.add_argument("--max-cost-usd", type=float, default=None, help="Budget for each BenchFlow job")
+    parser.add_argument("--skills-budget-chars", type=int, default=8_000)
+
+
+def split_tasks(task_ids: list[str]) -> dict[str, list[str]]:
+    """Split task IDs 60/20/20 in a fixed order from a SHA-256 of the seed and the ID."""
+    ordered = sorted(task_ids, key=lambda task_id: hashlib.sha256(f"{SPLIT_SEED}:{task_id}".encode()).hexdigest())
+    train_end = int(len(ordered) * SPLIT_FRACTIONS["train"])
+    val_end = train_end + int(len(ordered) * SPLIT_FRACTIONS["val"])
+    return {"train": ordered[:train_end], "val": ordered[train_end:val_end], "test": ordered[val_end:]}
+
+
+def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> BenchmarkDefinition:
+    """Bind the pinned task list, the BenchFlow harness and both editable components."""
+    if args.parallel_jobs < 1 or args.skills_budget_chars < 1:
+        raise ValueError("--parallel-jobs and --skills-budget-chars must be positive")
+    oracle = args.agent == "oracle"
+    adapter = SkillsBenchAdapter(
+        SkillsBenchConfig(
+            agent=args.agent,
+            model=None if oracle else models.solver_model,
+            jobs_dir=args.jobs_dir or args.run_dir / "benchflow",
+            skillsbench_root=args.skillsbench_root,
+            sandbox=args.sandbox,
+            concurrency=args.max_workers,
+            parallel_jobs=args.parallel_jobs,
+            bench_executable=args.bench_executable,
+            max_cost_usd=args.max_cost_usd,
+            skills_budget_chars=args.skills_budget_chars,
+        )
+    )
+    task_ids = sorted(task for task in adapter.library.task_skills if (adapter.tasks_dir / task / "task.md").is_file())
+    splits = split_tasks(task_ids)
+    records: dict[str, list[dict[str, Any]]] = {
+        split: [
+            {"id": "skillsbench:" + task_id, "task_id": task_id, "split": split, "source_ref": SKILLSBENCH_COMMIT}
+            for task_id in ids
+        ]
+        for split, ids in splits.items()
+    }
+    family = resolve_template_family(args.template_family, models.solver_model)
+    return BenchmarkDefinition(
+        name="skillsbench",
+        adapter=SharedSkillsBenchAdapter(adapter, [record for split in records.values() for record in split]),
+        seed_candidate={COMPONENT: structured_prompt(SEED_INSTRUCTION, family), SKILLS_COMPONENT: TASK_SKILLS_TOKEN},
+        trainset=records["train"],
+        valset=records["val"],
+        testset=records["test"],
+        source={
+            "repository": "benchflow-ai/skillsbench",
+            "commit": SKILLSBENCH_COMMIT,
+            "split_policy": SPLIT_POLICY,
+            "split_seed": SPLIT_SEED,
+            "splits": splits,
+            "skill_count": len(adapter.library.skills),
+        },
+        runtime={
+            "harness": HARNESS_VERSION,
+            "agent": args.agent,
+            "agent_model": None if oracle else models.solver_model,
+            "sandbox": args.sandbox,
+            "trials_per_job": args.max_workers,
+            "parallel_jobs": args.parallel_jobs,
+            "max_cost_usd_per_job": args.max_cost_usd,
+            "skills_budget_chars": args.skills_budget_chars,
+            "skill_loading": "name_and_description_listing_in_extra_instruction_files_at_/skills",
+            "attempts_per_task_per_repetition": 1,
+            "repeat_seed_policy": "fresh BenchFlow job per repetition; BenchFlow has no request seed",
+            "timing": "BenchFlow result.json finished_at minus started_at",
+        },
+        metric_name=METRIC_NAME,
+        test_repetitions=TEST_REPETITIONS,
+        component_kinds={COMPONENT: "system_prompt", SKILLS_COMPONENT: SKILL_LIST_KIND},
+        templates={SKILL_LIST_KIND: VerbatimPromptTemplate()},
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Route the entrypoint into the shared runner."""
+    return run_cli(benchmark_name="skillsbench", build_benchmark=build_benchmark, add_arguments=add_arguments, argv=argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

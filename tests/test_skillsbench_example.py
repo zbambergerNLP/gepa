@@ -1,0 +1,120 @@
+from dataclasses import replace
+
+import pytest
+
+from examples.common.benchmark_runner import build_parser, resolve_models, validate_definition
+from examples.skillsbench import main as skillsbench
+from gepa.adapters.skillsbench_adapter import SkillsBenchAdapter
+from gepa.core.adapter import EvaluationBatch
+from tests.test_skillsbench_adapter import FakeBench, _make_skillsbench, _value_after
+
+
+@pytest.fixture
+def harness(tmp_path, monkeypatch):
+    root = tmp_path / "skillsbench"
+    head = _make_skillsbench(root)
+    for task_id in "abcde":
+        (root / "tasks" / task_id).mkdir(exist_ok=True)
+        (root / "tasks" / task_id / "task.md").write_text(f"Task {task_id}.")
+    # A folder with no task.md is not a task.
+    (root / "tasks" / "notes" / "environment").mkdir(parents=True)
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    bench = FakeBench(jobs, {t: {"reward": 1.0 if t != "b" else 0.0} for t in "abcde"})
+    monkeypatch.setattr(
+        skillsbench,
+        "SkillsBenchAdapter",
+        lambda config: SkillsBenchAdapter(replace(config, source_ref=head), runner=bench),
+    )
+
+    def build(*extra):
+        argv = ["--run-dir", str(tmp_path / "run"), "--skillsbench-root", str(root), "--jobs-dir", str(jobs), *extra]
+        args = build_parser("skillsbench", skillsbench.add_arguments).parse_args(argv)
+        return skillsbench.build_benchmark(args, resolve_models(args))
+
+    return build, bench
+
+
+def test_split_is_fixed_disjoint_and_complete():
+    ids = [f"task-{i}" for i in range(87)]
+    splits = skillsbench.split_tasks(ids)
+    assert [len(splits[s]) for s in ("train", "val", "test")] == [52, 17, 18]
+    assert sorted(t for s in splits.values() for t in s) == sorted(ids)
+    assert skillsbench.split_tasks(list(reversed(ids))) == splits
+
+
+def test_definition_has_both_components_and_only_real_tasks(harness):
+    build, _ = harness
+    definition = build()
+    validate_definition(definition)
+    assert definition.seed_candidate["skills"] == "@task"
+    assert "instruction" in definition.seed_candidate
+    assert definition.component_kinds == {"instruction": "system_prompt", "skills": "skill_list"}
+    assert "skill_list" in definition.templates
+    records = definition.trainset + definition.valset + definition.testset
+    assert sorted(r["task_id"] for r in records) == list("abcde")
+    assert definition.source["splits"] == skillsbench.split_tasks(list("abcde"))
+
+
+def test_oracle_agent_sends_no_model(harness):
+    build, bench = harness
+    definition = build("--agent", "oracle")
+    assert definition.runtime["agent_model"] is None
+    adapter = definition.adapter
+    record = (definition.trainset + definition.valset + definition.testset)[0]
+    adapter.evaluate([record], definition.seed_candidate)
+    assert "--model" not in bench.commands[0]
+    assert _value_after(bench.commands[0], "--agent") == ["oracle"]
+
+
+def test_wrapper_checks_split_and_record_drift(harness):
+    build, _ = harness
+    definition = build()
+    adapter = definition.adapter
+    records = definition.trainset + definition.valset + definition.testset
+    other = next(r for r in records if r["split"] != records[0]["split"])
+    adapter.set_evaluation_context(split=records[0]["split"], repetition=0, seed=0)
+    with pytest.raises(ValueError, match="split"):
+        adapter.evaluate([other], definition.seed_candidate)
+    with pytest.raises(ValueError, match="drift"):
+        adapter.evaluate([{**records[0], "task_id": "x"}], definition.seed_candidate)
+
+
+def test_padded_training_duplicates_get_fresh_jobs(harness):
+    build, bench = harness
+    definition = build()
+    adapter = definition.adapter
+    train = definition.trainset[0]
+    adapter.set_evaluation_context(split="train", repetition=0, seed=0)
+    result = adapter.evaluate([train, train], definition.seed_candidate)
+    assert len(bench.commands) == 2
+    assert [o["id"] for o in result.outputs] == [train["id"], train["id"]]
+    assert result.num_metric_calls == 2
+    assert all(o["elapsed_seconds"] == 42.5 for o in result.outputs)
+
+
+def test_duplicates_outside_training_are_rejected(harness):
+    build, _ = harness
+    definition = build()
+    adapter = definition.adapter
+    record = (definition.valset + definition.testset)[0]
+    adapter.set_evaluation_context(split=record["split"], repetition=0, seed=0)
+    with pytest.raises(ValueError, match="padded training"):
+        adapter.evaluate([record, record], definition.seed_candidate)
+
+
+def test_summary_reports_mean_over_repetitions(harness):
+    build, _ = harness
+    definition = build()
+    records = definition.trainset + definition.valset + definition.testset
+    ids = [{"id": r["id"]} for r in records]
+    runs = [
+        EvaluationBatch(outputs=ids, scores=[1.0] * len(ids)),
+        EvaluationBatch(outputs=ids, scores=[0.0] * len(ids)),
+    ]
+    summary = definition.adapter.summarize_evaluation(records, runs)
+    assert summary["pass_at_1"] == 0.5
+    assert summary["repetition_pass_at_1"] == [1.0, 0.0]
+    assert summary["repetitions"] == 2
+    with pytest.raises(ValueError, match="reordered"):
+        definition.adapter.summarize_evaluation(records, [EvaluationBatch(outputs=ids[::-1] + [{}], scores=[1.0])])

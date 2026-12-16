@@ -8,7 +8,6 @@ import pytest
 from gepa.adapters.skillsbench_adapter import (
     SkillsBenchAdapter,
     SkillsBenchConfig,
-    SkillsBenchExecutionError,
 )
 from gepa.adapters.skillsbench_adapter.skillsbench_adapter import (
     Skill,
@@ -172,8 +171,8 @@ def test_copied_skills_are_removed_after_the_run(tmp_path, skillsbench):
     assert not Path(skills_dir).exists()
 
     # The copy is also removed when BenchFlow writes no result.
-    with pytest.raises(SkillsBenchExecutionError):
-        adapter.evaluate([{"task_id": "b"}], {"instruction": "x"})
+    result = adapter.evaluate([{"task_id": "b"}], {"instruction": "x"})
+    assert result.scores == [0.0]
     assert list((tmp_path / "jobs").glob("*.skills")) == []
 
 
@@ -288,10 +287,50 @@ def test_retried_task_scores_the_newest_attempt(tmp_path, skillsbench):
     assert result.outputs[0]["error"] is None
 
 
-def test_missing_result_raises_with_bench_output(tmp_path, skillsbench):
-    adapter, _ = _adapter(tmp_path, skillsbench, {"a": {"reward": 1.0}})
-    with pytest.raises(SkillsBenchExecutionError, match="'b'.*boom"):
-        adapter.evaluate([{"task_id": "a"}, {"task_id": "b"}], {"instruction": "x", "skills": "alpha"})
+def test_missing_result_is_retried_then_scored_zero_with_bench_output(tmp_path, skillsbench):
+    adapter, bench = _adapter(tmp_path, skillsbench, {"a": {"reward": 1.0}})
+    candidate = {"instruction": "x", "skills": "gamma"}
+    result = adapter.evaluate([{"task_id": "a"}, {"task_id": "b"}], candidate, capture_traces=True)
+
+    # Both tasks share one job; only "b" runs again, in a job of its own.
+    assert [_value_after(c, "--include") for c in bench.commands] == [["a", "b"], ["b"]]
+    (first,) = _value_after(bench.commands[0], "--job-name")
+    assert _value_after(bench.commands[1], "--job-name") == [f"{first}-retry1"]
+    assert _value_after(bench.commands[1], "--concurrency") == ["1"]
+    assert result.scores == [1.0, 0.0]
+    assert result.num_metric_calls == 2
+    missing = result.outputs[1]
+    assert missing["reward"] is None and missing["rollout_dir"] == ""
+    assert missing["error"] is not None and "'b'" in missing["error"] and "boom" in missing["error"]
+    assert result.trajectories is not None
+    assert result.trajectories[1]["error"] == missing["error"]
+    dataset = adapter.make_reflective_dataset(candidate, result, ["instruction"])
+    assert "boom" in dataset["instruction"][1]["Feedback"]
+
+
+def test_retry_that_writes_a_result_is_scored(tmp_path, skillsbench):
+    adapter, _ = _adapter(tmp_path, skillsbench, {})
+    calls = []
+
+    def flaky(command):
+        calls.append(command)
+        if len(calls) == 2:
+            job_dir = adapter.config.jobs_dir / _value_after(command, "--job-name")[0]
+            _write_rollout(job_dir, "a", reward=1.0)
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="docker info timed out")
+
+    adapter._runner = flaky
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    assert len(calls) == 2
+    assert result.scores == [1.0]
+    assert result.outputs[0]["error"] is None
+
+
+def test_no_retries_when_disabled(tmp_path, skillsbench):
+    adapter, bench = _adapter(tmp_path, skillsbench, {}, missing_result_retries=0)
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    assert len(bench.commands) == 1
+    assert result.scores == [0.0]
 
 
 def test_unknown_task_and_components_are_rejected(tmp_path, skillsbench):

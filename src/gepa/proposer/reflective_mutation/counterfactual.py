@@ -342,6 +342,7 @@ def counterfactual_policy_contract(
     n_alternatives: int = DEFAULT_COUNTERFACTUAL_ALTERNATIVES,
     k: int = DEFAULT_VERBALIZED_ACTION_K,
     tau: float | None = None,
+    custom_templates: bool = False,
 ) -> dict[str, Any]:
     """Describe the counterfactual policy for run contracts.
 
@@ -349,6 +350,8 @@ def counterfactual_policy_contract(
         n_alternatives: Alternatives requested per decisive step.
         k: Maximum candidates the selector scores per job.
         tau: Fixed tail threshold, or ``None`` for ``1 / k_effective`` per job.
+        custom_templates: Whether the run sets per-component reflection templates. Those
+            components use ``CUSTOM_TEMPLATE_DIRECTION_SUFFIX``, so its hash is recorded too.
 
     Returns:
         JSON-serializable policy fields used for reproducible runs.
@@ -365,6 +368,11 @@ def counterfactual_policy_contract(
         "tau": tau if tau is not None else "1/k_effective",
         "sampling": "tail",
         "selection_granularity": "per_job",
+        **(
+            {"custom_direction_sha256": hashlib.sha256(CUSTOM_TEMPLATE_DIRECTION_SUFFIX.encode()).hexdigest()}
+            if custom_templates
+            else {}
+        ),
     }
 
 

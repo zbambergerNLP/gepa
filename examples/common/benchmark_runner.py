@@ -605,7 +605,11 @@ def _run_condition_locked(
                 if settings["stateless_action_selection"]
                 else None
             ),
-            **({"counterfactual_policy": counterfactual_policy_contract()} if condition == "counterfactual" else {}),
+            **(
+                {"counterfactual_policy": counterfactual_policy_contract(custom_templates=bool(reflection_templates))}
+                if condition == "counterfactual"
+                else {}
+            ),
             **({"reflection_prompt_templates": reflection_templates} if reflection_templates else {}),
         },
     }

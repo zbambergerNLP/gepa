@@ -563,3 +563,12 @@ def test_default_template_direction_still_asks_for_an_instruction():
     reflector.reflect(*_job())
 
     assert "Write the new instruction so that it applies this lesson" in lm.prompts[2]
+
+
+def test_policy_contract_records_custom_direction_only_with_templates():
+    default = counterfactual_policy_contract()
+    custom = counterfactual_policy_contract(custom_templates=True)
+
+    assert "custom_direction_sha256" not in default
+    assert custom["prompts_sha256"] == default["prompts_sha256"]
+    assert len(custom["custom_direction_sha256"]) == 64

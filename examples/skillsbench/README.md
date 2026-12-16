@@ -17,7 +17,8 @@ Skill loading follows the pattern of Codex and Claude Code. The agent sees a
 listing of `- name: description (/skills/<name>/SKILL.md)` lines, in list
 order, within a character budget (8,000 by default). Each description is cut
 to 1,024 characters. When the budget is too small, a skill is listed by name
-only, and then a note says how many skills are not listed. The skill folders are mounted at `/skills`, and the
+and path only, and then a note says how many skills are not listed. The skill
+folders are mounted at `/skills`, and the
 agent reads a `SKILL.md` file only when it needs it. The skill files stay
 fixed; GEPA changes only which skills load and in which order. A skill from
 another task is labeled `name (from task)` in the results.

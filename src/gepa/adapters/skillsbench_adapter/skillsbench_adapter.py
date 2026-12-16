@@ -233,7 +233,9 @@ class SkillsBenchConfig:
             that do not fit lose their description, and then their line. The
             default is the Codex budget.
         skill_description_chars: Most characters of one skill description in the listing.
-        extra_args: More arguments for ``bench eval run``.
+        extra_args: More arguments for ``bench eval run``. Do not repeat the flags the adapter sets
+            (``--jobs-dir``, ``--job-name``, ``--include``, ``--skill-mode``, ``--skills-dir``): the last
+            value wins, and the adapter reads results from its own job folder.
         max_trace_chars: Character limit for the agent trace in reflection feedback.
     """
 

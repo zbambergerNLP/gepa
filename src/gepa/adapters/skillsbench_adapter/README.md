@@ -18,8 +18,8 @@ The agent gets a listing of `- name: description (/skills/<name>/SKILL.md)`
 lines, in list order, and reads a `SKILL.md` file only when it needs it. Each
 description is cut to `description_chars`. The listing stays within
 `skills_budget_chars`: a skill that does not fit with its description is listed
-by name only, and when no line fits, a note gives the number of skills that are
-not listed. A skill that comes from another task is labeled `name (from task)`
+by name and path only. When no line fits, a note gives the number of skills
+that are not listed. A skill that comes from another task is labeled `name (from task)`
 in the outputs and the reflection feedback. When the task has its own skill of
 that name, the task's copy is used. Otherwise the first task (in sorted order)
 that has the skill supplies it. Unknown names are ignored and reported.
@@ -45,7 +45,13 @@ from pathlib import Path
 from gepa.adapters.skillsbench_adapter import SkillsBenchAdapter, SkillsBenchConfig
 
 adapter = SkillsBenchAdapter(
-    SkillsBenchConfig(agent="claude", model="claude-sonnet-5-5", jobs_dir=Path("runs/skillsbench"))
+    SkillsBenchConfig(
+        agent="claude",
+        model="claude-sonnet-5-5",
+        jobs_dir=Path("runs/skillsbench"),
+        # A clone of benchflow-ai/skillsbench, checked out at SKILLSBENCH_COMMIT.
+        skillsbench_root=Path("~/.cache/gepa/skillsbench").expanduser(),
+    )
 )
 batch = [{"task_id": "citation-check"}, {"task_id": "xlsx-recover-data"}]
 result = adapter.evaluate(batch, {"instruction": "Read each relevant skill before you start."})

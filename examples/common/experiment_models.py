@@ -41,7 +41,8 @@ DEEPSEEK_V4_1_FLASH_MODEL_INFO = {
 # in EXPERIMENT_MODELS, so the local vLLM benchmarks keep their two-model matrix.
 DEEPSEEK_V4_1_FLASH_1214_REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 DEEPSEEK_V4_1_FLASH_1214_MODEL = f"deepinfra/{DEEPSEEK_V4_1_FLASH_1214_REPO}"
-DEEPSEEK_V4_1_FLASH_1214_REVISION = "1589ebaad349c28fa53ee02584ff0b48c1728522"
+# DeepInfra serves its own (fp8) copy and does not publish a checkpoint revision, so runs record the
+# route as provider-managed. The Hugging Face head at integration time was 1589ebaad349c28fa53ee02584ff0b48c1728522.
 # LiteLLM has no price for this route, so its cost would read as 0.0. DeepInfra
 # price: $0.20 per 1M input, $0.03 per 1M cached input and $0.60 per 1M output tokens.
 DEEPSEEK_V4_1_FLASH_1214_PRICE = {
@@ -57,7 +58,6 @@ EXPERIMENT_NUM_RETRIES = PROVIDER_SDK_RETRIES
 _EXPERIMENT_MODEL_VERSIONS = {
     QWEN3_8_27B_MODEL: QWEN3_8_27B_REVISION,
     DEEPSEEK_V4_1_FLASH_MODEL: DEEPSEEK_V4_1_FLASH_REVISION,
-    DEEPSEEK_V4_1_FLASH_1214_MODEL: DEEPSEEK_V4_1_FLASH_1214_REVISION,
 }
 
 # These settings follow each checkpoint's published generation configuration;
@@ -169,7 +169,7 @@ def experiment_model_version(model: str) -> str:
     Raises:
         ValueError: The model is not part of the experiment matrix.
     """
-    if model.startswith("openrouter/"):
+    if model.startswith(("openrouter/", "deepinfra/")):
         return "provider-managed; checkpoint revision unavailable"
     if model not in _EXPERIMENT_MODEL_VERSIONS:
         supported = ", ".join(_EXPERIMENT_MODEL_VERSIONS)
@@ -238,6 +238,8 @@ def validate_experiment_vllm_version(model: str, version: str) -> None:
         ValueError: The model or installed serving version is unsupported.
     """
     validate_experiment_model_pair(model, model)
+    if model not in EXPERIMENT_MODELS:
+        raise ValueError(f"{model} is not served by local vLLM; expected one of: {', '.join(EXPERIMENT_MODELS)}")
     if model == DEEPSEEK_V4_1_FLASH_MODEL:
         expected = DEEPSEEK_VLLM_VERSION
         if Version(version) != Version(expected):

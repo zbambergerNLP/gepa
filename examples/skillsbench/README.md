@@ -51,8 +51,11 @@ SHA-256 of `0:<task_id>` and cuts them 60/20/20: 52 train, 17 validation and
 SkillsBench uses one model for the agent and the proposer. The default is
 `deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214`, the
 [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
-checkpoint at revision `1589ebaad349c28fa53ee02584ff0b48c1728522`, served by
-DeepInfra.
+model served by DeepInfra. DeepInfra serves its own copy (listed as fp8) and
+does not publish the checkpoint revision, so the run records the revision as
+provider-managed. The Hugging Face head at integration time was
+`1589ebaad349c28fa53ee02584ff0b48c1728522`. We cannot verify that DeepInfra
+serves that revision.
 
 The two roles get different settings:
 
@@ -63,7 +66,10 @@ The two roles get different settings:
   The run identity records an empty solver `kwargs` and the agent environment
   in `runtime.agent_env`.
 - The proposer gets the full DeepSeek-V4.1-Flash settings: temperature 1.0,
-  top-p 0.95, thinking on, reasoning effort 75 and seed 0.
+  top-p 0.95, `max_tokens` 131072 and seed 0. Thinking on and reasoning
+  effort 75 are requested through `chat_template_kwargs`. No live call
+  verified how DeepInfra handles them. The proposer gets no
+  `thinking_token_budget`, because DeepInfra's chat API has no such field.
 
 This default applies to SkillsBench only. The other benchmarks keep
 Qwen3.8-27B and the older DeepSeek-V4.1-Flash on local vLLM. To use that pair
@@ -89,7 +95,7 @@ You do not need `--api-base`. LiteLLM's DeepInfra provider drops `seed` by
 default, so the proposer settings allow it explicitly and the request carries
 seed 0.
 
-LiteLLM has no price for this model. The entrypoint registers the DeepInfra
+LiteLLM has no price for this model. The shared runner registers the DeepInfra
 price ($0.20 per 1M input tokens, $0.03 per 1M cached input tokens, $0.60 per
 1M output tokens), so the proposer cost is not 0.0.
 
@@ -98,7 +104,9 @@ cost on this route, and an unknown cost stops new rollouts after the first
 rollout. Run without a cost cap, or give BenchFlow `--token-budget` through
 `SkillsBenchConfig.extra_args` (the entrypoint has no flag for it).
 
-A free check with the reference solutions (no model calls):
+Every run that calls the hosted model needs `--allow-api-calls`. Without the
+flag, the run stops before it sends a request. The only exception is the free
+check with the reference solutions, which sends no model request:
 
 ```bash
 uv run python -m examples.skillsbench.main --mode baseline --agent oracle --test-limit 2

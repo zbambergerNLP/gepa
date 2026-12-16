@@ -11,13 +11,12 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 from examples.common.experiment_models import (
     DEEPSEEK_V4_1_FLASH_1214_MODEL,
     DEEPSEEK_V4_1_FLASH_1214_PRICE,
-    DEEPSEEK_V4_1_FLASH_1214_REVISION,
     DEEPSEEK_V4_1_FLASH_MODEL,
     DEEPSEEK_V4_1_FLASH_MODEL_INFO,
     DEEPSEEK_V4_1_FLASH_REVISION,
-    EXPERIMENT_MODELS,
     DEFAULT_PROPOSER_MODEL,
     DEFAULT_SOLVER_MODEL,
+    EXPERIMENT_MODELS,
     QWEN3_8_27B_MODEL,
     experiment_decoding,
     experiment_model_info,
@@ -27,7 +26,8 @@ from examples.common.experiment_models import (
     validate_experiment_model_pair,
     validate_experiment_vllm_version,
 )
-from examples.common.model_settings import OPTIMIZER_ROLE, resolve_benchmark_lm_kwargs
+from examples.common.model_settings import OPTIMIZER_ROLE, SOLVER_ROLE, resolve_benchmark_lm_kwargs
+from examples.common.provider_retries import ProviderRequestError
 
 
 def test_deepseek_profile_uses_the_pinned_local_identity() -> None:
@@ -122,8 +122,10 @@ def test_removed_model_routes_cannot_start_or_resume_a_campaign(model: str) -> N
 def test_deepseek_1214_is_a_separate_deepinfra_arm() -> None:
     """Add the 1214 checkpoint without changing the old DeepSeek arm or the shared defaults."""
     assert DEEPSEEK_V4_1_FLASH_1214_MODEL == "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214"
-    assert DEEPSEEK_V4_1_FLASH_1214_REVISION == "1589ebaad349c28fa53ee02584ff0b48c1728522"
-    assert experiment_model_version(DEEPSEEK_V4_1_FLASH_1214_MODEL) == DEEPSEEK_V4_1_FLASH_1214_REVISION
+    # DeepInfra does not publish the revision it serves, so the run does not record one as fact.
+    assert (
+        experiment_model_version(DEEPSEEK_V4_1_FLASH_1214_MODEL) == "provider-managed; checkpoint revision unavailable"
+    )
     assert experiment_model_version(DEEPSEEK_V4_1_FLASH_MODEL) == "dba1be0a40aa45a94ad051997016db3960a90277"
     assert experiment_decoding(DEEPSEEK_V4_1_FLASH_1214_MODEL) == experiment_decoding(DEEPSEEK_V4_1_FLASH_MODEL)
     for explicit in (False, True):
@@ -176,7 +178,25 @@ def test_deepseek_1214_request_carries_the_recorded_seed(monkeypatch) -> None:
         return httpx.Response(400, json={"error": {"message": "offline"}}, request=request)
 
     monkeypatch.setattr(httpx.Client, "send", capture)
-    with pytest.raises(Exception):
+    with pytest.raises(ProviderRequestError):
         LM(DEEPSEEK_V4_1_FLASH_1214_MODEL, **{**kwargs, "num_retries": 0})("hi")
     assert sent
     assert sent[0]["seed"] == kwargs["seed"] == 0
+
+
+@pytest.mark.parametrize("role", [SOLVER_ROLE, OPTIMIZER_ROLE])
+def test_deepseek_1214_records_only_fields_deepinfra_accepts(role: str) -> None:
+    """Skip thinking_token_budget, which DeepInfra's chat API does not have; keep it for local vLLM."""
+    kwargs = resolve_benchmark_lm_kwargs(DEEPSEEK_V4_1_FLASH_1214_MODEL, None, role=role)
+    assert kwargs["extra_body"] == {"chat_template_kwargs": {"reasoning_effort": 75, "thinking": True}}
+    assert kwargs["max_tokens"] == (65_536 if role == SOLVER_ROLE else 131_072)
+    local = resolve_benchmark_lm_kwargs(DEEPSEEK_V4_1_FLASH_MODEL, None, role=role)
+    assert local["extra_body"]["thinking_token_budget"] == (32_768 if role == SOLVER_ROLE else 98_304)
+
+
+@pytest.mark.parametrize("version", ["0.1.1.dev5+ge77daef89", "0.17.0", "0.29.1"])
+def test_vllm_version_check_rejects_a_hosted_model(version: str) -> None:
+    """Apply no local vLLM rule to the DeepInfra route."""
+    with pytest.raises(ValueError, match="not served by local vLLM"):
+        validate_experiment_vllm_version(DEEPSEEK_V4_1_FLASH_1214_MODEL, version)
+    validate_experiment_vllm_version(QWEN3_8_27B_MODEL, "0.17.0")

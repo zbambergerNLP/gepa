@@ -37,7 +37,15 @@ def harness(tmp_path, monkeypatch):
         lambda config: SkillsBenchAdapter(replace(config, source_ref=head), runner=bench),
     )
 
-    argv = ["--run-dir", str(tmp_path / "run"), "--skillsbench-root", str(root), "--jobs-dir", str(jobs)]
+    argv = [
+        "--run-dir",
+        str(tmp_path / "run"),
+        "--skillsbench-root",
+        str(root),
+        "--jobs-dir",
+        str(jobs),
+        "--allow-api-calls",
+    ]
 
     def build(*extra):
         args = build_parser("skillsbench", skillsbench.add_arguments).parse_args([*argv, *extra])
@@ -70,7 +78,7 @@ def test_definition_has_both_components_and_only_real_tasks(harness):
 
 def test_default_agent_and_proposer_use_deepseek_1214(harness):
     build, bench = harness
-    args = build_parser("skillsbench", skillsbench.add_arguments).parse_args([])
+    args = build_parser("skillsbench", skillsbench.add_arguments).parse_args(["--allow-api-calls"])
     models = resolve_models(args)
     assert models.solver_model == models.proposer_model == DEEPSEEK_V4_1_FLASH_1214_MODEL
     assert models.proposer_api_base is None
@@ -117,6 +125,58 @@ def test_run_contract_records_only_what_the_agent_gets(harness, monkeypatch):
     assert proposer["seed"] == 0 and proposer["allowed_openai_params"] == ["seed"]
     assert proposer["temperature"] == 1.0 and proposer["top_p"] == 0.95
     assert definition.runtime["agent_env"] == seen["identity"]["runtime"]["agent_env"]
+
+
+def _capture_stages(monkeypatch):
+    seen = {}
+
+    def capture(args, definition, models, identity, conditions):
+        seen.update(identity=identity, models=models)
+        return 0
+
+    monkeypatch.setattr(benchmark_runner, "_execute_stages", capture)
+    return seen
+
+
+def test_hosted_default_needs_allow_api_calls(harness, monkeypatch):
+    build, bench = harness
+    seen = _capture_stages(monkeypatch)
+    argv = [arg for arg in build.argv if arg != "--allow-api-calls"]
+    for mode in ("optimize", "baseline"):
+        with pytest.raises(ValueError, match="requires --allow-api-calls"):
+            skillsbench.main([*argv, "--mode", mode])
+    # The proposer of an oracle optimization run still calls the hosted model.
+    with pytest.raises(ValueError, match="requires --allow-api-calls"):
+        skillsbench.main([*argv, "--agent", "oracle"])
+    assert not seen and not bench.commands
+
+
+def test_oracle_baseline_runs_without_allow_api_calls(harness, monkeypatch):
+    build, _ = harness
+    seen = _capture_stages(monkeypatch)
+    argv = [arg for arg in build.argv if arg != "--allow-api-calls"]
+    assert skillsbench.main([*argv, "--agent", "oracle", "--mode", "baseline"]) == 0
+    assert seen["identity"]["runtime"]["agent_model"] is None
+
+
+@pytest.mark.parametrize("benchmark", ["hotpotqa", "skillsbench"])
+def test_shared_runner_gates_hosted_models_and_registers_their_price(benchmark, tmp_path, monkeypatch):
+    registered = []
+    monkeypatch.setattr(benchmark_runner, "register_hosted_model_prices", lambda: registered.append(True))
+    add_arguments = importlib.import_module(f"examples.{benchmark}.main").add_arguments
+    parser = build_parser(benchmark, add_arguments)
+    hosted = ["--run-dir", str(tmp_path), "--model", DEEPSEEK_V4_1_FLASH_1214_MODEL]
+    hosted += ["--reflection-model", DEEPSEEK_V4_1_FLASH_1214_MODEL]
+    with pytest.raises(ValueError, match="requires --allow-api-calls"):
+        resolve_models(parser.parse_args(hosted))
+    assert resolve_models(parser.parse_args([*hosted, "--allow-api-calls"])).proposer_model == (
+        DEEPSEEK_V4_1_FLASH_1214_MODEL
+    )
+    assert registered == [True]
+    # Local vLLM models need no flag and register no price.
+    local = ["--run-dir", str(tmp_path), "--model", QWEN3_8_27B_MODEL, "--reflection-model", DEEPSEEK_V4_1_FLASH_MODEL]
+    assert resolve_models(parser.parse_args(local)).solver_model == QWEN3_8_27B_MODEL
+    assert registered == [True]
 
 
 @pytest.mark.parametrize("benchmark", ["hotpotqa", "appworld", "taubench", "terminalbench", "obliqbench"])

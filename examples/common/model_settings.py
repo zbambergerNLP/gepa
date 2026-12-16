@@ -26,7 +26,6 @@ OPTIMIZER_MAX_TOKENS = {
 OPTIMIZER_THINKING_TOKENS = {
     QWEN3_8_27B_MODEL: 24_576,
     DEEPSEEK_V4_1_FLASH_MODEL: 98_304,
-    DEEPSEEK_V4_1_FLASH_1214_MODEL: 98_304,
 }
 
 
@@ -76,10 +75,14 @@ def resolve_benchmark_lm_kwargs(
     }
     extra_body = kwargs["extra_body"]
     assert isinstance(extra_body, dict)
-    kwargs["extra_body"] = {
-        **extra_body,
-        "thinking_token_budget": SOLVER_THINKING_TOKENS if role == SOLVER_ROLE else OPTIMIZER_THINKING_TOKENS[model],
-    }
+    # DeepInfra's chat API has no thinking_token_budget field, so it is not sent or recorded there.
+    if not model.startswith("deepinfra/"):
+        kwargs["extra_body"] = {
+            **extra_body,
+            "thinking_token_budget": SOLVER_THINKING_TOKENS
+            if role == SOLVER_ROLE
+            else OPTIMIZER_THINKING_TOKENS[model],
+        }
     if api_base is not None:
         kwargs["api_base"] = api_base
     return kwargs

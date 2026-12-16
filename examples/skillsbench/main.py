@@ -14,7 +14,7 @@ from typing import Any
 
 from examples.common.benchmark_runner import run_cli
 from examples.common.benchmark_types import BenchmarkDefinition, BenchmarkModels
-from examples.common.experiment_models import DEEPSEEK_V4_1_FLASH_1214_MODEL, register_hosted_model_prices
+from examples.common.experiment_models import DEEPSEEK_V4_1_FLASH_1214_MODEL
 from examples.common.react_v2 import resolve_template_family, structured_prompt
 from examples.skillsbench.benchmark_settings import (
     DEFAULT_MODEL,
@@ -69,6 +69,11 @@ def agent_env(args: argparse.Namespace, models: BenchmarkModels) -> dict[str, st
 def configure_models(args: argparse.Namespace, models: BenchmarkModels) -> BenchmarkModels:
     """Record no solver request settings: the agent gets only the model and its agent environment."""
     return replace(models, solver_kwargs={})
+
+
+def model_calls(args: argparse.Namespace) -> bool:
+    """Return False for the oracle baseline: it runs the reference solutions and sends no model request."""
+    return not (args.agent == "oracle" and args.mode == "baseline")
 
 
 def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> BenchmarkDefinition:
@@ -143,13 +148,13 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
 
 def main(argv: list[str] | None = None) -> int:
     """Route the entrypoint into the shared runner."""
-    register_hosted_model_prices()
     return run_cli(
         benchmark_name="skillsbench",
         build_benchmark=build_benchmark,
         add_arguments=add_arguments,
         argv=argv,
         configure_models=configure_models,
+        model_calls=model_calls,
     )
 
 

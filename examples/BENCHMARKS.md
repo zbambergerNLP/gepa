@@ -1,19 +1,21 @@
 # Shared benchmark experiments
 
-The seven benchmark entrypoints use `examples.common.benchmark_runner` for model
+The eight benchmark entrypoints use `examples.common.benchmark_runner` for model
 roles, optimization, validation selection, held-out evaluation, baseline reuse,
 resume checks, and timing. Each adapter owns its official data, task execution,
 scoring, and benchmark-specific constants.
 
-All agent and chatbot optimizations edit **system instructions only**. The shared
-runner rejects user-prompt, skill, or other editable component kinds. Each adapter
-also validates its exact candidate keys. Task inputs, demonstrations, tool
-definitions, auxiliary prompts, skills, parsers, and workflows stay fixed.
-HotPotQA exposes the system instructions of its four fixed DSPy predictors.
+All agent and chatbot optimizations edit **system instructions**. The shared
+runner rejects user-prompt and other editable component kinds, unless a benchmark
+gives that kind its own template. Each adapter also validates its exact candidate
+keys. Task inputs, demonstrations, tool definitions, auxiliary prompts, parsers,
+and workflows stay fixed. HotPotQA exposes the system instructions of its four
+fixed DSPy predictors. SkillsBench also edits the ordered list of skills that the
+agent loads; the skill files themselves stay fixed.
 
 For execution on this computer with a hosted model API, see the
 [local OpenRouter setup](local_api/README.md). It supports explicit solver and
-proposer choices for all seven entrypoints, including OpenAI models, with one key
+proposer choices for the other seven entrypoints, including OpenAI models, with one key
 for model calls, Tau's simulator/judge and the optional Jev controller.
 
 | Benchmark | Entry module | Default task harness | Editable components |
@@ -25,6 +27,7 @@ for model calls, Tau's simulator/judge and the optional Jev controller.
 | [AppWorld](appworld/README.md) | `examples.appworld.main` | Published ReAct code-agent pattern and official state evaluator | System prompt |
 | [Tau banking knowledge](taubench/README.md) | `examples.taubench.main` | Official text agent, user simulator, BM25 tools and reward evaluator | Agent system prompt |
 | [SWE-bench Live](swebench_live/README.md) | `examples.swebench_live.main` | Live-recommended SWE-agent fork, pinned default configuration, Apptainer execution and official grader | Upstream agent system template |
+| [SkillsBench](skillsbench/README.md) | `examples.skillsbench.main` | BenchFlow 0.10.5 `bench eval run`, OpenHands agent, local Docker; 87 pinned tasks, 195 skills | Agent instruction and ordered skill list |
 
 For the original Della entrypoints, the default **solver** is `hosted_vllm/Qwen/Qwen3.8-27B`; the default **proposer**
 is `hosted_vllm/deepseek-ai/DeepSeek-V4.1-Flash`. Exact checkpoint revisions,

@@ -247,6 +247,20 @@ def test_agent_benchmark_definitions_reject_non_system_edits(tmp_path, name, kin
     assert benchmark.adapter.calls == []
 
 
+def test_extra_component_kind_needs_its_own_template(tmp_path):
+    """Accept a non-system component only when the benchmark supplies its template."""
+    benchmark = definition(tmp_path)
+    seed = {**benchmark.seed_candidate, "skills": "@task"}
+    kinds = {**dict.fromkeys(benchmark.seed_candidate, "system_prompt"), "skills": "skill_list"}
+    with pytest.raises(ValueError, match="only system prompts"):
+        runner.validate_definition(replace(benchmark, seed_candidate=seed, component_kinds=kinds))
+    runner.validate_definition(
+        replace(
+            benchmark, seed_candidate=seed, component_kinds=kinds, templates={"skill_list": VerbatimPromptTemplate()}
+        )
+    )
+
+
 @pytest.mark.parametrize(
     "scores, outputs",
     [

@@ -366,6 +366,9 @@ def test_sandbox_failure_that_repeats_scores_zero_with_its_error(tmp_path, skill
         {"reward": None, "error": "Process closed stdout (rc=137)", "n_tool_calls": 17},
         # The model answered without a tool call.
         {"reward": None, "error": "verifier crashed", "n_tool_calls": 0, "agent_result": {"n_input_tokens": 900}},
+        {"reward": None, "error": "verifier crashed", "n_tool_calls": 0, "n_input_tokens": 900},
+        {"reward": None, "error": "verifier crashed", "n_tool_calls": 0, "n_cache_read_tokens": 900},
+        {"reward": None, "error": "verifier crashed", "n_tool_calls": 0, "agent_outcome": {"last_http_status": 200}},
         # A scored trial is final, even with no tool calls.
         {"reward": 0.0, "n_tool_calls": 0},
     ],
@@ -375,6 +378,34 @@ def test_trial_after_the_agent_started_is_not_retried(tmp_path, skillsbench, rol
     result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
     assert len(bench.commands) == 1
     assert result.outputs[0]["rollout_dir"] != ""
+
+
+def test_startup_failure_after_an_attempt_where_the_agent_worked_is_not_retried(tmp_path, skillsbench):
+    adapter, _ = _adapter(tmp_path, skillsbench, {})
+    calls = []
+
+    def oom_then_startup_failure(command):
+        calls.append(command)
+        job_dir = adapter.config.jobs_dir / _value_after(command, "--job-name")[0]
+        _write_rollout(
+            job_dir, "a", reward=None, error="rc=137", suffix="worked", transport_error_info={"oom_kills": 1}
+        )
+        os.utime(job_dir / "a__worked" / "result.json", (1_000_000, 1_000_000))
+        _write_rollout(job_dir, "a", reward=None, error="ACP initialize timed out", n_tool_calls=0, suffix="late")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    adapter._runner = oom_then_startup_failure
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    # BenchFlow's own retry already gave the agent its attempt, so the adapter does not run the task again.
+    assert len(calls) == 1
+    assert result.scores == [0.0]
+    assert result.outputs[0]["rollout_dir"].endswith("a__late")
+
+
+def test_startup_failure_without_an_error_says_so(tmp_path, skillsbench):
+    adapter, _ = _adapter(tmp_path, skillsbench, {"a": {"reward": None, "n_tool_calls": 0}})
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    assert result.outputs[0]["error"].endswith("(no category): no error recorded")
 
 
 def test_out_of_memory_kill_is_named_in_the_error(tmp_path, skillsbench):

@@ -364,7 +364,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
         for task_id in task_ids:
             rollout_dir, skills = rollouts[task_id]
             if isinstance(rollout_dir, str):
-                # BenchFlow wrote no result, so the task counts as failed.
+                # BenchFlow wrote no result, or the sandbox failed before the agent, so the task counts as failed.
                 outputs.append(
                     {
                         "task_id": task_id,
@@ -409,7 +409,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
         )
 
     def _run_group(self, group: _Group, instruction: str) -> dict[str, Path | str]:
-        """Run one group and return each task's rollout folder, or the error when BenchFlow wrote no result."""
+        """Run one group and return each task's rollout folder, or the error when there is no usable result."""
         job_name = f"gepa-{uuid.uuid4().hex[:12]}"
         skills_dir = Path(self.config.jobs_dir) / f"{job_name}.skills" if group.skills else None
         try:
@@ -444,7 +444,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 if not pending:
                     break
                 logger.warning(
-                    "SkillsBench attempt %d wrote no result for %s: %s",
+                    "SkillsBench attempt %d got no usable result for %s: %s",
                     attempt + 1,
                     ", ".join(pending),
                     found[pending[0]],
@@ -457,7 +457,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
 
     @staticmethod
     def _find_rollout(job_dir: Path, task_id: str, completed: subprocess.CompletedProcess) -> Path | str:
-        """Return the newest rollout folder of a task, or an error message when there is none."""
+        """Return the newest rollout folder of a task, or an error message when there is no usable one."""
         matches = sorted(p.parent for p in job_dir.glob(f"{task_id}__*/result.json"))
         if not matches:
             detail = clip_text((completed.stderr or "") + (completed.stdout or ""), 2_000, head_and_tail=True)
@@ -467,12 +467,14 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
             )
         # Retries write more rollout folders; the newest one holds the final attempt.
         newest = max(matches, key=lambda p: (p / "result.json").stat().st_mtime)
-        result = json.loads((newest / "result.json").read_text())
-        if _sandbox_failed_before_agent(result):
-            # The agent did no work, so another attempt gives it no second chance at the task.
+        results = [json.loads((p / "result.json").read_text()) for p in matches]
+        if all(_sandbox_failed_before_agent(result) for result in results):
+            # No attempt reached the agent, so another attempt gives it no second chance at the task.
+            result = json.loads((newest / "result.json").read_text())
             return (
                 f"BenchFlow could not start task {task_id!r} in {job_dir} "
-                f"({result.get('error_category') or 'no category'}): {_result_error(result)}"
+                f"({result.get('error_category') or 'no category'}): "
+                f"{_result_error(result) or 'no error recorded'}"
             )
         return newest
 
@@ -580,11 +582,18 @@ def _feedback(trajectory: SkillsBenchTrajectory) -> str:
     return "\n".join(lines)
 
 
+_AGENT_WORK_FIELDS = ("n_input_tokens", "n_output_tokens", "n_cache_read_tokens", "total_tokens")
+
+
 def _sandbox_failed_before_agent(result: Mapping[str, Any]) -> bool:
-    """Return True for an unscored trial whose agent made no tool call and used no model tokens."""
+    """Return True for an unscored trial whose agent made no tool call, used no tokens and got no model reply."""
+    if result.get("rewards") is not None or result.get("n_tool_calls"):
+        return False
     agent_result = result.get("agent_result") or {}
-    tokens = result.get("n_input_tokens") or agent_result.get("n_input_tokens")
-    return result.get("rewards") is None and not result.get("n_tool_calls") and not tokens
+    if any(result.get(field) or agent_result.get(field) for field in _AGENT_WORK_FIELDS):
+        return False
+    outcome = result.get("agent_outcome") or {}
+    return not (outcome.get("http_status_counts") or outcome.get("last_http_status"))
 
 
 def _result_error(result: Mapping[str, Any]) -> str | None:

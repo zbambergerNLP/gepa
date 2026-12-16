@@ -540,3 +540,26 @@ def test_strategy_lm_wrapper_can_be_copied():
 
     wrapper = _FailureJournaledLM(lambda prompt: "x")
     assert copy.copy(wrapper)("p") == "x"
+
+
+def test_custom_template_direction_does_not_ask_for_an_instruction():
+    lm = DispatchLM()
+    template = {"sys": "LIST FORMAT\n<curr_param>\n<side_info>\nWrite one name per line within ``` blocks."}
+    reflector = CounterfactualReflectionLM(
+        lm, n_alternatives=2, rng=random.Random(0), reflection_prompt_template=template
+    )
+    reflector.reflect(*_job())
+
+    edit_prompt = lm.prompts[2]
+    assert edit_prompt.startswith("LIST FORMAT")
+    assert "## Direction for this edit" in edit_prompt
+    assert "Write the new instruction" not in edit_prompt
+    assert "Use the output format that the task above asks for" in edit_prompt
+
+
+def test_default_template_direction_still_asks_for_an_instruction():
+    lm = DispatchLM()
+    reflector = CounterfactualReflectionLM(lm, n_alternatives=2, rng=random.Random(0))
+    reflector.reflect(*_job())
+
+    assert "Write the new instruction so that it applies this lesson" in lm.prompts[2]

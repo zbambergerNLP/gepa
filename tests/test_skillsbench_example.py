@@ -393,7 +393,7 @@ class _StopOptimizeError(Exception):
     pass
 
 
-@pytest.mark.parametrize("condition", ["vanilla", "counterfactual", "react_v2"])
+@pytest.mark.parametrize("condition", ["vanilla", "counterfactual", "react_v2", "react_v2_random"])
 def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch, condition):
     build, _ = harness
     seen = {}
@@ -406,7 +406,7 @@ def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch,
     with pytest.raises(_StopOptimizeError):
         skillsbench.main([*build.argv, "--mode", "optimize", "--condition", condition, "--max-metric-calls", "10"])
     contract = next((Path(build.argv[1]) / condition).glob("benchmark-run-contract.json")).read_text()
-    if condition != "react_v2":
+    if condition in {"vanilla", "counterfactual"}:
         template = seen["reflection_prompt_template"]
         assert set(template) == {"skills"}
         assert "<curr_param>" in template["skills"] and "<side_info>" in template["skills"]

@@ -254,6 +254,14 @@ The lesson that leads to that action:
 Write the new instruction so that it applies this lesson. Keep the parts of the current instruction that still \
 work. Provide the new instructions within ``` blocks."""
 
+# A caller's own template sets the output format, so its direction must not ask for an instruction.
+CUSTOM_TEMPLATE_DIRECTION_SUFFIX = EDIT_DIRECTION_SUFFIX.replace(
+    "Write the new instruction so that it applies this lesson. Keep the parts of the current instruction that still \
+work. Provide the new instructions within ``` blocks.",
+    "Write the new text so that it applies this lesson. Keep the parts of the current text that still work. Use the \
+output format that the task above asks for, within ``` blocks.",
+)
+
 _TRACE_RE = re.compile(r"<trace\b[^>]*>(.*?)</trace>", re.DOTALL | re.IGNORECASE)
 _ALTERNATIVE_RE = re.compile(r"<alternative\b[^>]*>(.*?)</alternative>", re.DOTALL | re.IGNORECASE)
 
@@ -521,7 +529,8 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
             metadata["counterfactual_raw_output"] = cf_output
             ideas = parse_counterfactual_ideas(cf_output)
             metadata["counterfactual_pool"] = [idea.to_dict() for idea in ideas]
-            prompt, messages = self._render(candidate[name], dataset[name], self._resolve_template(name))
+            edit_template = self._resolve_template(name)
+            prompt, messages = self._render(candidate[name], dataset[name], edit_template)
             if ideas:
                 feedback = self._summarize_feedback({name: dataset[name]}, self.text_limits.stateless_feedback_chars)
                 try:
@@ -539,7 +548,8 @@ class CounterfactualReflectionLM(StatelessReflectionLM):
                     continue
                 metadata["counterfactual_choice"] = idea.menu_id
                 metadata["counterfactual_selector"] = selector_record
-                suffix = EDIT_DIRECTION_SUFFIX.format(
+                direction = EDIT_DIRECTION_SUFFIX if edit_template is None else CUSTOM_TEMPLATE_DIRECTION_SUFFIX
+                suffix = direction.format(
                     decisive_step=idea.decisive_step, action=idea.action, reflection=idea.reflection
                 )
                 prompt, messages = self._append_direction(prompt, suffix)

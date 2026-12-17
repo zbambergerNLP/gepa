@@ -18,6 +18,8 @@ from examples.common.benchmark_types import BenchmarkDefinition
 from examples.common.experiment_models import DEFAULT_PROPOSER_MODEL, DEFAULT_SOLVER_MODEL
 from examples.common.react_v2 import structured_prompt
 from gepa.core.adapter import EvaluationBatch
+from gepa.proposer.reflective_mutation.free_direction import FREE_DIRECTION_MENU_SOURCE
+from gepa.proposer.reflective_mutation.three_role import REFLECTION_RUN_CONTRACT_FILENAME
 from gepa.strategies.document_template import VerbatimPromptTemplate
 from gepa.strategies.jev_constants import JEV_MODEL
 
@@ -32,6 +34,8 @@ VARIANT_CASES = [
     ("react_v2", ["--reflection-level", "1"]),
     ("react_v2", ["--reflection-level", "1", "--editor-mode", "single_call"]),
     ("react_v2_random", ["--reflection-level", "1"]),
+    ("react_v2_free_vs", []),
+    ("react_v2_free_vs_rewrite", []),
     ("react_v2", ["--proposal-policy", "independent", "--editor-mode", "react"]),
     ("react_v2", ["--proposal-policy", "independent", "--editor-mode", "single_call"]),
     ("react_v2", ["--reflection-level", "1", "--edit-tool-set", "minimal"]),
@@ -432,8 +436,27 @@ def test_real_optimizer_pilots_cover_supported_variants_without_test_leakage(
         ],
     }
     assert runner.run_cli(**kwargs) == 0
-    directory = tmp_path / "run" / "optimizer-pilot" / ("react_v2" if condition == "forest" else condition)
+    label = "react_v2" if condition == "forest" else condition
+    level = flags[flags.index("--reflection-level") + 1] if "--reflection-level" in flags else "2"
+    if label == "react_v2" and level != "2":
+        # A non-default react_v2 level gets its own directory beside the default arm.
+        label = f"react_v2-level{level}"
+    directory = tmp_path / "run" / "optimizer-pilot" / label
     contract = json.loads((directory / runner.RUN_CONTRACT_FILENAME).read_text())
+    assert contract.get("run_label") == (label if label.startswith("react_v2-level") else None)
+    if condition == "react_v2_free_vs":
+        # The free-direction Controller ran: its prompt reached the model and its policy is in the contract.
+        assert any("Write free-form edit directions" in str(call) for model in models for call in model.calls)
+        controller = json.loads((directory / REFLECTION_RUN_CONTRACT_FILENAME).read_text())["controller"]
+        assert controller["menu_source"] == FREE_DIRECTION_MENU_SOURCE
+        assert controller["factorization"] == "free_direction_region"
+        assert len(controller["prompt_sha256"]) == 64
+    if condition == "react_v2_free_vs_rewrite":
+        # The section-free Controller ran, and its contract names the one-call rewrite editor.
+        assert any("Write free-form edit directions" in str(call) for model in models for call in model.calls)
+        reflection = json.loads((directory / REFLECTION_RUN_CONTRACT_FILENAME).read_text())
+        assert reflection["controller"]["factorization"] == "free_direction_rewrite"
+        assert reflection["react_execution"]["scope"] == "whole_document"
     winner = json.loads((directory / "pilot-winner.json").read_text())
     assert winner["selection_split"] == "train"
     assert "validation_score" not in winner
@@ -718,7 +741,6 @@ def test_nondivisible_opportunity_budget_is_rejected_before_model_work(tmp_path,
 @pytest.mark.parametrize(
     "flag, value",
     [
-        ("--reflection-level", "1"),
         ("--controller-selection", "uniform_random"),
         ("--module-selector", "all"),
         ("--proposal-policy", "independent"),
@@ -757,6 +779,35 @@ def test_variant_and_pilot_setting_drift_is_rejected_before_more_model_work(tmp_
     assert len(benchmark.adapter.calls) == calls
 
 
+def test_level_one_react_v2_gets_its_own_run_directory_and_contract(tmp_path, monkeypatch):
+    """Run the matched level-1 control beside default react_v2 with no shared directory or contract."""
+    benchmark = definition(tmp_path)
+    install_proposer(monkeypatch)
+    base = ["--run-dir", str(tmp_path / "run"), "--mode", "optimizer-pilot", "--pilot-size", "1"]
+
+    def run(*flags):
+        runner.run_cli(
+            benchmark_name="local",
+            build_benchmark=lambda args, models: benchmark,
+            add_arguments=lambda parser: None,
+            argv=[*base, *flags],
+        )
+
+    run("--condition", "react_v2")
+    run("--condition", "react_v2", "--reflection-level", "1")
+    # An explicit default level resumes the default arm instead of making a third directory.
+    run("--condition", "react_v2", "--reflection-level", "2")
+    root = tmp_path / "run" / "optimizer-pilot"
+    assert sorted(path.name for path in root.iterdir() if path.is_dir()) == ["react_v2", "react_v2-level1"]
+    default = json.loads((root / "react_v2" / runner.RUN_CONTRACT_FILENAME).read_text())
+    level_one = json.loads((root / "react_v2-level1" / runner.RUN_CONTRACT_FILENAME).read_text())
+    assert "run_label" not in default and default["optimizer"]["reflection_level"] == 2
+    assert level_one["run_label"] == "react_v2-level1"
+    assert level_one["condition"] == "react_v2" and level_one["optimizer"]["reflection_level"] == 1
+    controller = json.loads((root / "react_v2-level1" / REFLECTION_RUN_CONTRACT_FILENAME).read_text())["controller"]
+    assert controller["factorization"] == "region_only"
+
+
 @pytest.mark.parametrize(
     "flags",
     [
@@ -764,6 +815,9 @@ def test_variant_and_pilot_setting_drift_is_rejected_before_more_model_work(tmp_
         ["--condition", "react_v2_random", "--module-selector", "controller"],
         ["--condition", "react_v2", "--reflection-level", "1", "--controller-selection", "jev"],
         ["--condition", "react_v2", "--reflection-level", "0", "--controller-selection", "uniform_random"],
+        ["--condition", "react_v2_free_vs", "--reflection-level", "2"],
+        ["--condition", "react_v2_free_vs", "--reflection-level", "0"],
+        ["--condition", "react_v2_free_vs_rewrite", "--reflection-level", "2"],
         ["--condition", "react_v2", "--edit-tool-set", "minimal"],
         ["--condition", "react_v2", "--editor-mode", "react"],
         ["--proposal-count", "2"],

@@ -1,4 +1,5 @@
 import importlib
+import json
 import os
 import random
 from dataclasses import replace
@@ -476,7 +477,33 @@ class _StopOptimizeError(Exception):
     pass
 
 
-@pytest.mark.parametrize("condition", ["vanilla", "counterfactual", "react_v2", "react_v2_random"])
+def test_level_one_react_v2_control_gets_its_own_run_directory(harness, monkeypatch):
+    """Run the matched level-1 control through the SkillsBench entry point beside default react_v2."""
+    build, _ = harness
+    seen = []
+
+    def capture(**kwargs):
+        seen.append(kwargs)
+        raise _StopOptimizeError
+
+    monkeypatch.setattr(benchmark_runner, "optimize", capture)
+    base = [*build.argv, "--mode", "optimize", "--condition", "react_v2", "--max-metric-calls", "10"]
+    for extra in ([], ["--reflection-level", "1"]):
+        with pytest.raises(_StopOptimizeError):
+            skillsbench.main([*base, *extra])
+    root = Path(build.argv[1])
+    default = json.loads((root / "react_v2" / "benchmark-run-contract.json").read_text())
+    level_one = json.loads((root / "react_v2-level1" / "benchmark-run-contract.json").read_text())
+    assert "run_label" not in default and default["optimizer"]["reflection_level"] == 2
+    assert level_one["run_label"] == "react_v2-level1"
+    assert level_one["optimizer"]["reflection_level"] == 1
+    assert [Path(kwargs["run_dir"]).name for kwargs in seen] == ["react_v2", "react_v2-level1"]
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["vanilla", "counterfactual", "react_v2", "react_v2_random", "react_v2_free_vs", "react_v2_free_vs_rewrite"],
+)
 def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch, condition):
     build, _ = harness
     seen = {}
@@ -489,7 +516,8 @@ def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch,
     with pytest.raises(_StopOptimizeError):
         skillsbench.main([*build.argv, "--mode", "optimize", "--condition", condition, "--max-metric-calls", "10"])
     contract = next((Path(build.argv[1]) / condition).glob("benchmark-run-contract.json")).read_text()
-    if condition in {"vanilla", "counterfactual"}:
+    if condition in {"vanilla", "counterfactual", "react_v2_free_vs_rewrite"}:
+        # The whole-document rewrite arm renders vanilla's prompt, so it gets the same template.
         template = seen["reflection_prompt_template"]
         assert set(template) == {"skills"}
         assert "<curr_param>" in template["skills"] and "<side_info>" in template["skills"]

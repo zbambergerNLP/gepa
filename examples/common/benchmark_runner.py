@@ -29,10 +29,12 @@ from examples.common.benchmark_settings import (
 )
 from examples.common.benchmark_types import BenchmarkBuilder, BenchmarkDefinition, BenchmarkModels
 from examples.common.benchmark_variants import (
+    DIRECTED_CONDITIONS,
     FOREST_CONDITIONS,
     add_variant_arguments,
     optimizer_budget,
     proposal_strategies,
+    run_label,
     selected_conditions,
     variant_settings,
 )
@@ -61,6 +63,11 @@ from gepa.proposer.reflective_mutation.counterfactual import (
     CounterfactualReflectionLM,
     counterfactual_policy_contract,
 )
+from gepa.proposer.reflective_mutation.free_direction import (
+    FreeDirectionReflectionLM,
+    FreeDirectionRewriteReflectionLM,
+)
+from gepa.proposer.reflective_mutation.three_role import ThreeRoleReflectionLM
 from gepa.response_journal import stable_api_base_identity
 from gepa.strategies.action_space import (
     ActionSelector,
@@ -80,6 +87,11 @@ from gepa.strategies.intervention import SEMANTIC_ACTIONS, StatelessActionConstr
 from gepa.utils.stop_condition import MaxCandidateProposalsStopper
 
 RUN_CONTRACT_FILENAME = "benchmark-run-contract.json"
+# Level-1 FOREST arms whose Controller menu replaces the fixed catalog.
+DIRECTED_STRATEGIES: dict[str, type[ThreeRoleReflectionLM]] = {
+    "react_v2_free_vs": FreeDirectionReflectionLM,
+    "react_v2_free_vs_rewrite": FreeDirectionRewriteReflectionLM,
+}
 TemplateFamily = Literal["generic", "openai", "anthropic", "google", "alibaba"]
 
 
@@ -557,11 +569,12 @@ def _run_condition(
     """Hold one exclusive writer lock for each resumable optimization directory."""
     root = args.run_dir / "optimizer-pilot" if args.mode == "optimizer-pilot" else args.run_dir
     root.mkdir(parents=True, exist_ok=True)
-    with (root / f".{condition}.lock").open("a") as lock:
+    label = run_label(args, condition)
+    with (root / f".{label}.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError(f"Another process is running {condition} in {args.run_dir}.") from exc
+            raise RuntimeError(f"Another process is running {label} in {args.run_dir}.") from exc
         return _run_condition_locked(definition, models, args, identity, condition)
 
 
@@ -574,7 +587,8 @@ def _run_condition_locked(
 ) -> dict[str, Any]:
     """Freeze the selected winner, withholding all held-out work from optimizer pilots."""
     pilot = args.mode == "optimizer-pilot"
-    directory = args.run_dir / "optimizer-pilot" / condition if pilot else args.run_dir / condition
+    label = run_label(args, condition)
+    directory = args.run_dir / "optimizer-pilot" / label if pilot else args.run_dir / label
     component_kinds = definition.component_kinds or dict.fromkeys(definition.seed_candidate, "system_prompt")
     template_family = cast(TemplateFamily, resolve_template_family(args.template_family, models.solver_model))
     settings = variant_settings(args, condition)
@@ -586,11 +600,15 @@ def _run_condition_locked(
     if definition.runtime.get("task_continuation") and "api_base" in proposer_identity_kwargs:
         proposer_identity_kwargs["api_base"] = stable_api_base_identity(proposer_identity_kwargs["api_base"])
     # FOREST strategies write their own prompts. The other conditions render these per-component templates.
-    reflection_templates = {} if condition in FOREST_CONDITIONS else definition.reflection_prompt_templates
+    # The whole-document rewrite arm renders vanilla's prompt, so it keeps the templates too.
+    own_prompts = condition in FOREST_CONDITIONS and condition != "react_v2_free_vs_rewrite"
+    reflection_templates = {} if own_prompts else definition.reflection_prompt_templates
     contract = {
         "schema_version": 2,
         "identity": identity,
         "condition": condition,
+        # Only a non-default react_v2 level gets a label, so other contracts keep their digest.
+        **({"run_label": label} if label != condition else {}),
         "mode": args.mode,
         "selection_split": "train" if pilot else "val",
         "optimization_data": {
@@ -676,6 +694,9 @@ def _run_condition_locked(
                 templates=definition.templates,
                 rng=random.Random(args.seed),
                 manifestor_temperature=proposer_kwargs.get("temperature"),
+                strategy_cls=(
+                    DIRECTED_STRATEGIES[condition] if condition in DIRECTED_CONDITIONS else ThreeRoleReflectionLM
+                ),
             )
         if condition == "counterfactual":
             # The front door binds the run RNG, as for the stateless action arm.
@@ -747,7 +768,7 @@ def _run_condition_locked(
             wandb_init_kwargs={
                 "project": args.wandb_project,
                 "entity": args.wandb_entity,
-                "name": f"{definition.name}-{condition}",
+                "name": f"{definition.name}-{label}",
                 "mode": "offline",
                 "config": contract,
             },

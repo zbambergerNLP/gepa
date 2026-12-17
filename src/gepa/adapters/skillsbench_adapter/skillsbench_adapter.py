@@ -382,12 +382,13 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 continue
             result = json.loads((rollout_dir / "result.json").read_text())
             reward = (result.get("rewards") or {}).get("reward")
-            if _has_newer_attempt(rollout_dir, task_id):
-                # BenchFlow retried this attempt, and its final attempt failed before the agent. That final
-                # attempt has no reward, so the task scores 0.0 as in BenchFlow's summary. This attempt
-                # still gives reflection the trace and error of the agent's work.
-                reward = None
             error = _result_error(result)
+            if _benchflow_retried(rollout_dir, task_id):
+                # BenchFlow does not count a retried attempt, and its later attempt failed before it gave a
+                # score. So the task scores 0.0 as in BenchFlow's summary. This attempt still gives reflection
+                # the trace and error of the agent's work, and the note says why the reward does not count.
+                reward = None
+                error = f"{error}\n{_RETRIED_NOTE}" if error else _RETRIED_NOTE
             outputs.append(
                 {
                     "task_id": task_id,
@@ -591,8 +592,21 @@ def _feedback(trajectory: SkillsBenchTrajectory) -> str:
 _AGENT_WORK_FIELDS = ("n_input_tokens", "n_output_tokens", "n_cache_read_tokens", "total_tokens")
 
 
-def _has_newer_attempt(rollout_dir: Path, task_id: str) -> bool:
-    """Return True when the job has a newer rollout of the task than this one."""
+_RETRIED_NOTE = (
+    "BenchFlow retried this attempt, so its reward does not count. "
+    "The later attempt failed before it gave a score (for example, the sandbox did not start)."
+)
+
+
+def _benchflow_retried(rollout_dir: Path, task_id: str) -> bool:
+    """Return True when BenchFlow retried this attempt, so it is not the trial's final result."""
+    try:
+        decision = json.loads((rollout_dir / "attempt-decision.json").read_text()).get("decision")
+    except (OSError, ValueError, AttributeError):
+        decision = None
+    if decision == "retried":
+        return True
+    # Without a decision record, a newer rollout of the task shows that BenchFlow tried again.
     mtime = (rollout_dir / "result.json").stat().st_mtime
     return any(f.stat().st_mtime > mtime for f in rollout_dir.parent.glob(f"{task_id}__*/result.json"))
 

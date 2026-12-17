@@ -1037,7 +1037,11 @@ def test_insert_into_an_empty_section_returns_only_the_selected_body(native: boo
             [
                 ToolCompletion(
                     "",
-                    (NativeToolCall("insert", "INSERT_TEXT", json.dumps({"anchor": "", "where": "after", "text": "helper"})),),
+                    (
+                        NativeToolCall(
+                            "insert", "INSERT_TEXT", json.dumps({"anchor": "", "where": "after", "text": "helper"})
+                        ),
+                    ),
                 ),
                 ToolCompletion("<finish>Done.</finish>", ()),
             ]
@@ -1087,12 +1091,21 @@ def test_finish_without_a_change_drops_the_proposal() -> None:
 
 def test_empty_section_error_restates_only_the_editable_body() -> None:
     """Recover when an empty-section MOVE mistakenly targets feedback text."""
-    lm = NativeScriptedLM([
-        ToolCompletion(content="", tool_calls=[NativeToolCall(
-            id="move", name="MOVE_TEXT", arguments={"target": "feedback text", "anchor": "trace text", "where": "after"}
-        )]),
-        ToolCompletion(content="<finish>The selected body is empty, so nothing can move.</finish>", tool_calls=[]),
-    ])
+    lm = NativeScriptedLM(
+        [
+            ToolCompletion(
+                content="",
+                tool_calls=[
+                    NativeToolCall(
+                        id="move",
+                        name="MOVE_TEXT",
+                        arguments={"target": "feedback text", "anchor": "trace text", "where": "after"},
+                    )
+                ],
+            ),
+            ToolCompletion(content="<finish>The selected body is empty, so nothing can move.</finish>", tool_calls=[]),
+        ]
+    )
     result = run(lm, component_text=TEMPLATE.render({"Rules": ""}), preferred_tool=EditTool.MOVE_TEXT)
     assert not result.changed and result.new_text == ""
     assert [step.action for step in result.steps] == ["INVALID", "FINISH"]
@@ -1210,6 +1223,41 @@ def test_max_chars_violation_is_returned_as_an_error_observation() -> None:
     assert result.changed is False
     assert result.new_text == RULES_TEXT
     assert "exceeding max_chars" in result.steps[0].observation
+
+
+def run_two_sections(replies: list[str], max_chars: int | None):
+    """Run one ReAct V2 session on the Role and Rules sections together."""
+    proposer = ReActV2Proposer(ScriptedLM(replies), TEMPLATE, EDIT_TOOL_SETS["broad"], max_iterations=2)
+    region = TEMPLATE.region_text(PROMPT, ("Role", "Rules"))
+    target = EditTarget("sys", "Role+Rules")
+    result = proposer.propose(region, target, None, None, "The answer was vague.", "Input: q\nOutput: a", [], max_chars)
+    return region, result
+
+
+def test_multi_section_max_chars_counts_only_body_text() -> None:
+    """Count section bodies, not headers, against max_chars for several sections."""
+    body_chars = len("helper") + len(RULES_TEXT)
+    region, result = run_two_sections(
+        [tool_call(EditTool.REPLACE_TEXT, target="helper", text="helpers"), "<finish>Done.</finish>"],
+        body_chars + 1,
+    )
+    assert result.changed and result.new_text == region.replace("helper", "helpers", 1)
+    assert "The selected sections are unchanged" not in result.steps[0].observation
+
+
+def test_multi_section_max_chars_violation_uses_plural_text() -> None:
+    """Name the body characters of several sections when they exceed max_chars."""
+    body_chars = len("helper") + len(RULES_TEXT)
+    region, result = run_two_sections(
+        [tool_call(EditTool.REPLACE_TEXT, target="helper", text="helpers"), "<finish>Done.</finish>"],
+        body_chars,
+    )
+    assert result.changed is False and result.new_text == region
+    assert f"Edited sections hold {body_chars + 1} characters, exceeding max_chars={body_chars}." in (
+        result.steps[0].observation
+    )
+    assert "The selected sections are unchanged." in result.steps[0].observation
+    assert "Latest selected sections region (" in result.steps[0].observation
 
 
 @pytest.mark.parametrize("tool", [EditTool.DELETE_TEXT, EditTool.REPLACE_TEXT, EditTool.MOVE_TEXT])

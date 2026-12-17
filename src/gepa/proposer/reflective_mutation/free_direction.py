@@ -567,6 +567,8 @@ def _splice_sections(
         if new_body.strip() and new_body.strip() != parent_bodies[section].strip():
             bodies[section] = new_body
     if all(bodies[section] == parent_bodies[section] for section in sections):
+        if template.is_verbatim:
+            return parent, "The rewrite returned the parent text unchanged."
         return parent, "The rewrite left the named sections unchanged."
     return template.render(bodies), None
 

@@ -50,7 +50,8 @@ class ReActV2Step:
         observation: Tool result or protocol error returned to the next turn.
         error: Error text for a rejected action, otherwise ``None``.
         executed_edit: Atomic insert/delete operations produced by a valid tool.
-        region_text: Complete selected-section body after the step.
+        region_text: Complete selected region after the step: one section body, or several sections
+            under their headers.
     """
 
     turn: int
@@ -755,12 +756,13 @@ class ReActV2Proposer:
         """Apply typed arguments inside the selected region.
 
         Args:
-            region_text: Current complete selected-section body.
-            edit_target: Named section used to validate the resulting body.
+            region_text: Current complete selected region: one section body, or several sections
+                under their headers.
+            edit_target: Named section or sections used to validate the resulting region.
             args: Parsed tool arguments.
 
         Returns:
-            Updated selected-section body and atomic log.
+            Updated selected region and atomic log.
 
         Raises:
             EditApplicationError: The literal target or anchor is invalid.

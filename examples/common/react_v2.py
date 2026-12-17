@@ -155,6 +155,7 @@ def build_react_v2_strategy(
     manifestor_temperature: float | None = 0.0,
     react_top_p: float | None = None,
     text_limits: TextLimits | None = None,
+    strategy_cls: type[ThreeRoleReflectionLM] = ThreeRoleReflectionLM,
 ) -> tuple[ThreeRoleReflectionLM, str]:
     """Build Controller -> Manifestor -> ReAct V2 with explicit role settings.
 
@@ -188,6 +189,7 @@ def build_react_v2_strategy(
             the shared settings, verbalized Controller selection uses a
             separate client with the original settings.
         text_limits: Optional character limits shared across all optimizer roles.
+        strategy_cls: Three-role strategy class; subclasses change only the Controller menu.
 
     Returns:
         Configured three-role strategy and its resolved template family.
@@ -235,7 +237,7 @@ def build_react_v2_strategy(
             (manifestor_kwargs, MANIFESTOR_ROLE),
         ):
             kwargs[PROVIDER_RETRY_KEY] = {**kwargs[PROVIDER_RETRY_KEY], "role": role}
-    strategy = ThreeRoleReflectionLM(
+    strategy = strategy_cls(
         base_lm=LM(reflection_model, **proposer_kwargs),
         level=level,
         edit_tool_set=edit_tool_set,

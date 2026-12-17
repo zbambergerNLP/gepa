@@ -476,7 +476,7 @@ class _StopOptimizeError(Exception):
     pass
 
 
-@pytest.mark.parametrize("condition", ["vanilla", "counterfactual", "react_v2", "react_v2_random"])
+@pytest.mark.parametrize("condition", ["vanilla", "counterfactual", "react_v2", "react_v2_random", "react_v2_free_vs"])
 def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch, condition):
     build, _ = harness
     seen = {}

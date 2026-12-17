@@ -60,6 +60,8 @@ from gepa.proposer.reflective_mutation.counterfactual import (
     CounterfactualReflectionLM,
     counterfactual_policy_contract,
 )
+from gepa.proposer.reflective_mutation.free_direction import FreeDirectionReflectionLM
+from gepa.proposer.reflective_mutation.three_role import ThreeRoleReflectionLM
 from gepa.response_journal import stable_api_base_identity
 from gepa.strategies.action_space import (
     ActionSelector,
@@ -79,6 +81,8 @@ from gepa.strategies.intervention import SEMANTIC_ACTIONS, StatelessActionConstr
 from gepa.utils.stop_condition import MaxCandidateProposalsStopper
 
 RUN_CONTRACT_FILENAME = "benchmark-run-contract.json"
+# Level-1 FOREST arms whose Controller menu replaces the fixed catalog.
+DIRECTED_STRATEGIES: dict[str, type[ThreeRoleReflectionLM]] = {"react_v2_free_vs": FreeDirectionReflectionLM}
 TemplateFamily = Literal["generic", "openai", "anthropic", "google", "alibaba"]
 
 
@@ -660,6 +664,7 @@ def _run_condition_locked(
                 templates=definition.templates,
                 rng=random.Random(args.seed),
                 manifestor_temperature=proposer_kwargs.get("temperature"),
+                strategy_cls=DIRECTED_STRATEGIES.get(condition, ThreeRoleReflectionLM),
             )
         if condition == "counterfactual":
             # The front door binds the run RNG, as for the stateless action arm.

@@ -15,9 +15,11 @@ from gepa.strategies.proposal_sampling import (
 from gepa.strategies.proposal_selection import AllImprovements, BestImprovement, TopKImprovements
 
 CONDITIONS = ("vanilla", "random", "action", "react_v2_random", "react_v2")
-FOREST_CONDITIONS = {"react_v2", "react_v2_random"}
+# Level-1 ReAct V2 arms whose Controller menu is generated, not the fixed catalog.
+DIRECTED_CONDITIONS = ("react_v2_free_vs",)
+FOREST_CONDITIONS = {"react_v2", "react_v2_random", *DIRECTED_CONDITIONS}
 # Selected only by name, so "all" keeps its historical expansion.
-OPT_IN_CONDITIONS = ("counterfactual",)
+OPT_IN_CONDITIONS = ("counterfactual", *DIRECTED_CONDITIONS)
 
 
 def add_variant_arguments(parser: argparse.ArgumentParser) -> None:
@@ -68,7 +70,10 @@ def selected_conditions(args: argparse.Namespace) -> tuple[str, ...]:
 def variant_settings(args: argparse.Namespace, condition: str) -> dict[str, Any]:
     """Return effective settings and reject unsupported combinations before model work."""
     forest = condition in FOREST_CONDITIONS
-    level = args.reflection_level if forest else 0
+    directed = condition in DIRECTED_CONDITIONS
+    level = 1 if directed else args.reflection_level if forest else 0
+    if directed and (args.controller_selection != "verbalized" or args.editor_mode == "single_call"):
+        raise ValueError(f"{condition} uses the verbalized Controller and the ReAct editor at level 1")
     controller = "uniform_random" if condition == "react_v2_random" else args.controller_selection
     policy = args.proposal_policy if forest and level == 2 else "independent"
     editor = args.editor_mode or ("single_call" if policy == "real_edit" else "react")

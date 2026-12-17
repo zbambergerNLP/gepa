@@ -50,6 +50,18 @@ class BenchmarkProposerLM:
             )
         if "Write the next instruction for a language model editor" in prompt:
             return "Add improved guidance supported by the training feedback."
+        if "Write free-form edit directions" in prompt:
+            slots = re.findall(r"^- (d\d+): ", prompt, re.M)
+            return (
+                "<response>"
+                + "".join(
+                    f"<candidate><action>{slot}</action><section>Objective</section>"
+                    f"<reasoning>Direction {slot}: clarify the training instructions.</reasoning>"
+                    f"<probability>{0.1 if index == 0 else 0.9}</probability></candidate>"
+                    for index, slot in enumerate(slots)
+                )
+                + "</response>"
+            )
         if "Choose edit actions that address" in prompt:
             options = re.findall(r"^- (\S+): ", prompt, re.M)
             chosen = next((item for item in options if "contextualize@Objective/" in item), None)

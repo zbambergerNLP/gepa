@@ -21,6 +21,10 @@ EXCLUDED_TASKS = {
     "glm-lake-mendota": (
         "its image is x86_64 only; on an arm64 host the OpenHands install needs a Rust build, which fails"
     ),
+    "pddl-tpp-planning": (
+        "its Dockerfile puts /root/.local/bin on PATH; the non-root agent cannot search /root, so the "
+        "OpenHands tmux check gets PermissionError and the agent stops before it starts"
+    ),
     "python-scala-translation": (
         "its Dockerfile runs an x86_64 coursier binary, which fails under Rosetta on an arm64 host"
     ),

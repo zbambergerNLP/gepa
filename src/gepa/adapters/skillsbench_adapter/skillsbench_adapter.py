@@ -465,7 +465,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
 
     @staticmethod
     def _find_rollout(job_dir: Path, task_id: str, completed: subprocess.CompletedProcess) -> Path | str:
-        """Return the newest rollout folder of a task, or an error message when there is no usable one."""
+        """Return BenchFlow's final attempt, else the newest one, that reached the agent; or an error message."""
         matches = sorted(p.parent for p in job_dir.glob(f"{task_id}__*/result.json"))
         if not matches:
             detail = clip_text((completed.stderr or "") + (completed.stdout or ""), 2_000, head_and_tail=True)
@@ -630,7 +630,7 @@ def _benchflow_retried(rollout_dir: Path, task_id: str) -> bool:
 
 
 def _sandbox_failed_before_agent(result: Mapping[str, Any]) -> bool:
-    """Return True for an unscored trial whose agent made no tool call, used no tokens and got no model reply."""
+    """Return True for an unscored trial with no tool call, tokens, model reply, verifier result or agent setup."""
     if result.get("rewards") is not None or result.get("n_tool_calls"):
         return False
     # The verifier runs only after the agent phase, and BenchFlow times agent_setup only once the sandbox

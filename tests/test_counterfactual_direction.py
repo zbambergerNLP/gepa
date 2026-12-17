@@ -1,6 +1,7 @@
 """Exercise the counterfactual idea-pool Controller with scripted language models."""
 
 import argparse
+import json
 import random
 from copy import deepcopy
 from dataclasses import replace
@@ -119,7 +120,8 @@ def test_idea_pool_is_the_controller_menu() -> None:
     assert "counterfactual analysis of the failures" in analysis
     assert "List 3 different actions" in analysis
     assert "- t1.a1: [step] The assistant answered curtly." in selection
-    assert "<section>section name</section>" in selection
+    assert "<section>section name; another section name</section>" in selection
+    assert "one or more document sections" in selection
     assert "EDIT@" not in selection
     # The selector sees the raw document and its real length, not the section inventory.
     assert PROMPT in selection
@@ -145,6 +147,7 @@ def test_tail_idea_reaches_the_editor_and_the_records() -> None:
     assert "counterfactual analysis of the failures" in sampling["counterfactual_prompt"]
     assert sampling["chosen_option"]["reflection"] == "Prefer warm wording over curt wording."
     assert sampling["chosen_section"] == "Rules"
+    assert sampling["chosen_sections"] == ["Rules"]
     assert sampling["section_fallback"] is False
     assert "Use a warm tone." in lm.react_calls[0][-1]["content"]
     assert "be kind" in proposal.new_texts["sys"]
@@ -204,6 +207,53 @@ def test_unknown_or_missing_section_draws_a_uniform_section(section: str | None)
     assert sampling["chosen_option"]["id"] == "t1.a3"
     assert sampling["section_fallback"] is True
     assert action["action_choice"] == f"t1.a3@{sampling['chosen_section']}"
+
+
+def multi_section_reply(sections: str) -> str:
+    """Render a pass-2 reply whose tail idea names ``sections``."""
+    return selection(("t1.a1", "Role", 0.5), ("t1.a2", "Role", 0.4), ("t1.a3", sections, 0.1))
+
+
+def test_idea_can_name_several_sections() -> None:
+    """Edit several named sections in one ReAct session and keep the rest of the document."""
+    edits = [
+        tool_call(EditTool.REPLACE_TEXT, target="helper", text="kind helper"),
+        tool_call(EditTool.REPLACE_TEXT, target="be nice", text="be kind"),
+        "<finish>Done.</finish>",
+    ]
+    lm = ScriptedLM(IDEAS, multi_section_reply("rules; ## role; Nowhere"), edits)
+    proposal, action = record(lm)
+    sampling = action["controller_sampling"]
+    assert action["action_choice"] == "t1.a3@Role+Rules"
+    assert action["action_target_section"] == "Role+Rules"
+    assert sampling["chosen_sections"] == ["Role", "Rules"]
+    assert sampling["unknown_sections"] == ["Nowhere"]
+    assert sampling["section_fallback"] is False
+    system, task = lm.react_calls[0][0]["content"], lm.react_calls[0][-1]["content"]
+    assert "Revise only the selected sections" in system
+    assert "You receive only one section body" not in system
+    assert json.dumps("## Role\nhelper\n\n## Rules\n- be nice\n- be brief\n") in task
+    template = build(ScriptedLM("", "", [])).templates["system_prompt"]
+    assert template.parse(proposal.new_texts["sys"]) == {
+        **template.parse(PROMPT),
+        "Role": "kind helper",
+        "Rules": "- be kind\n- be brief",
+    }
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        tool_call(EditTool.INSERT_TEXT, anchor="", where="after", text="## Extra\nmore\n"),
+        tool_call(EditTool.DELETE_TEXT, target="## Rules\n"),
+    ],
+)
+def test_several_section_edit_must_keep_the_region_headers(edit: str) -> None:
+    """Reject an edit that adds or removes a header, and drop the unchanged result."""
+    lm = ScriptedLM(IDEAS, multi_section_reply("Role; Rules"), [edit, "<finish>Stop.</finish>"])
+    proposal, _ = record(lm)
+    assert "sys" not in proposal.new_texts
+    assert "must keep exactly the headers" in lm.react_calls[1][-1]["content"]
 
 
 def test_one_idea_pool_scores_one_option() -> None:
@@ -301,7 +351,7 @@ def test_run_contract_records_the_counterfactual_policy() -> None:
     controller = build(ScriptedLM("", "", [])).run_contract({"sys": PROMPT})["controller"]
     assert controller["menu_source"] == COUNTERFACTUAL_MENU_SOURCE
     assert controller["factorization"] == "counterfactual_idea_region"
-    assert controller["version"] == 1
+    assert controller["version"] == 2
     policy = controller["counterfactual"]
     assert policy["pass1_prompt_sha256"] == prompt_sha256(COUNTERFACTUAL_PROMPT_TEMPLATE)
     assert policy["selector_prompt_sha256"] == prompt_sha256(COUNTERFACTUAL_SECTION_SELECTOR_PROMPT)

@@ -13,6 +13,8 @@ from gepa.proposer.reflective_mutation.react_v2_proposer import (
     _NATIVE_TOOL_PARAMETERS,
     _TOOL_CALL_BLOCK_RE,
     _TOOL_SCHEMAS,
+    MULTI_SECTION_BOUNDARY_RULE,
+    MULTI_SECTION_DOCUMENT_SCOPE,
     ReActV2Proposer,
     ReActV2ProtocolError,
     ReActV2Result,
@@ -135,9 +137,12 @@ class SingleCallProposer(ReActV2Proposer):
         observation_rule = (
             "" if require_edit and native else "You will not receive tool observations or a correction turn. "
         )
+        multi_section = len(edit_target.sections) > 1
         document_scope = (
             "Revise only the supplied prompt, exposed as one virtual region without a surrounding header."
             if self.template.is_verbatim
+            else MULTI_SECTION_DOCUMENT_SCOPE.format(kind=self.template.kind)
+            if multi_section
             else f"Revise only the selected section body of this structured {self.template.kind} document."
         )
         boundary_rule = (
@@ -145,6 +150,8 @@ class SingleCallProposer(ReActV2Proposer):
             "Any headings inside the supplied prompt are ordinary text. "
             "Other messages, tools and workflow are fixed and outside your scope. "
             if self.template.is_verbatim
+            else MULTI_SECTION_BOUNDARY_RULE + " "
+            if multi_section
             else "Never write surrounding document headers or edit another section. "
         )
         system = (

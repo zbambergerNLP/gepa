@@ -190,6 +190,16 @@ Available tools:
 {completion_rule}
 """
 
+# Scope rules for a region of several sections; one section keeps the rules above unchanged.
+MULTI_SECTION_DOCUMENT_SCOPE = (
+    "Revise only the selected sections of this structured {kind} document. The region shows each selected "
+    "section under its `## <Section>` header."
+)
+MULTI_SECTION_BOUNDARY_RULE = (
+    "The harness owns the rest of the document. Keep each `## <Section>` header of the region once and in its "
+    "order, and never write another header. Every target and non-empty anchor must come from the region."
+)
+
 REACT_V2_TASK_PROMPT = """\
 ## Selected component and region
 Component: {component}
@@ -618,10 +628,13 @@ class ReActV2Proposer:
                 "(the configured callable has no native-tool interface)"
             )
             tool_schemas = "\n\n".join(_TOOL_SCHEMAS[tool] for tool in self.allowed_tools)
+        multi_section = len(edit_target.sections) > 1
         system = REACT_V2_SYSTEM_PROMPT.format(
             document_scope=(
                 "Revise only the supplied prompt, exposed as one virtual region without a surrounding header."
                 if self.template.is_verbatim
+                else MULTI_SECTION_DOCUMENT_SCOPE.format(kind=self.template.kind)
+                if multi_section
                 else f"Revise only the selected section body of this structured {self.template.kind} document."
             ),
             boundary_rule=(
@@ -629,6 +642,8 @@ class ReActV2Proposer:
                 "Any headings inside the supplied prompt are ordinary text. Every target and non-empty anchor "
                 "must come from that prompt. Other messages, tools and workflow are fixed and outside your scope."
                 if self.template.is_verbatim
+                else MULTI_SECTION_BOUNDARY_RULE
+                if multi_section
                 else "The harness owns the surrounding document and its headers. You receive only one section body. "
                 "Never write\na `## <Section>` header; every target and non-empty anchor must come from the selected body."
             ),
@@ -736,7 +751,7 @@ class ReActV2Proposer:
         edit_target: EditTarget,
         args: EditArgs,
     ) -> tuple[str, list[str]]:
-        """Apply typed arguments inside the selected section body.
+        """Apply typed arguments inside the selected region.
 
         Args:
             region_text: Current complete selected-section body.
@@ -748,10 +763,11 @@ class ReActV2Proposer:
 
         Raises:
             EditApplicationError: The literal target or anchor is invalid.
-            MalformedDocumentError: The result contains a section header.
+            MalformedDocumentError: The result contains a section header that
+                the region does not allow.
         """
         new_region, executed = apply_edit(region_text, args)
-        self.template.replace_section_body("", edit_target.section, new_region)
+        self.template.replace_region("", edit_target.sections, new_region)
         return new_region, executed
 
     def propose(

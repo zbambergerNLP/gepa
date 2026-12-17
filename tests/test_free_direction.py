@@ -26,7 +26,6 @@ from gepa.proposer.reflective_mutation.free_direction import (
     FREE_DIRECTION_PROMPT,
     FREE_DIRECTION_REWRITE_PROMPT,
     REWRITE_DIRECTION_SUFFIX,
-    WHOLE_DOCUMENT_REGION,
     FreeDirectionReflectionLM,
     FreeDirectionRewriteReflectionLM,
     prompt_sha256,
@@ -274,21 +273,21 @@ def test_condition_is_an_opt_in_level_one_forest_arm() -> None:
 REWRITTEN = PROMPT.replace("be nice", "be kind and brief")
 
 
-def rewrite_directions(*entries: tuple[str, str, float]) -> str:
-    """Render a section-free Controller response from ``(slot, direction, probability)`` entries."""
+def rewrite_directions(*entries: tuple[str, str, str, float]) -> str:
+    """Render a Controller response from ``(slot, direction, sections, probability)`` entries."""
     return (
         "<response>"
         + "".join(
             f"<candidate><action>{slot}</action><reasoning>{direction}</reasoning>"
-            f"<probability>{probability}</probability></candidate>"
-            for slot, direction, probability in entries
+            f"<section>{sections}</section><probability>{probability}</probability></candidate>"
+            for slot, direction, sections, probability in entries
         )
         + "</response>"
     )
 
 
 class RewriteLM:
-    """Answer the section-free Controller, then the one rewrite call."""
+    """Answer the Controller, then the one rewrite call."""
 
     def __init__(self, controller_reply: str, rewrite_reply: str):
         self.replies = [controller_reply, rewrite_reply]
@@ -300,7 +299,7 @@ class RewriteLM:
 
 
 def build_rewrite(lm: RewriteLM, **kwargs: Any) -> FreeDirectionRewriteReflectionLM:
-    """Build the whole-document rewrite arm with three slots and a one-fifth tail."""
+    """Build the named-section rewrite arm with three slots and a one-fifth tail."""
     return FreeDirectionRewriteReflectionLM(
         lm,
         level=1,
@@ -313,71 +312,109 @@ def build_rewrite(lm: RewriteLM, **kwargs: Any) -> FreeDirectionRewriteReflectio
     )
 
 
-REWRITE_TAIL = rewrite_directions(
-    ("d1", "Rename the role.", 0.5),
-    ("d2", "Shorten the role.", 0.4),
-    ("d3", "Make the politeness rule warmer.", 0.1),
-)
+def rewrite_tail(sections: str) -> str:
+    """Return a Controller reply whose tail direction ``d3`` names ``sections``."""
+    return rewrite_directions(
+        ("d1", "Rename the role.", "Role", 0.5),
+        ("d2", "Shorten the role.", "Role", 0.4),
+        ("d3", "Make the politeness rule warmer.", sections, 0.1),
+    )
 
 
-def test_rewrite_controller_prompt_names_no_section() -> None:
-    """Ask for free-form directions with no section rule, tag or inventory."""
-    assert "<section>" not in FREE_DIRECTION_REWRITE_PROMPT
-    assert "<section>" in FREE_DIRECTION_PROMPT
-    lm = RewriteLM(REWRITE_TAIL, f"```\n{REWRITTEN}\n```")
-    build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+REWRITE_TAIL = rewrite_tail("Rules")
+
+
+def run_rewrite(controller_reply: str, rewritten: str) -> tuple[Any, RewriteLM]:
+    """Run one rewrite reflection and return the proposal and the scripted model."""
+    lm = RewriteLM(controller_reply, f"```\n{rewritten}\n```")
+    proposal, _ = build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    return proposal, lm
+
+
+def test_rewrite_controller_prompt_asks_for_sections() -> None:
+    """Ask for directions that each name one or more sections, over the section inventory."""
+    assert "one or more document sections" in FREE_DIRECTION_REWRITE_PROMPT
+    assert "<section>section name; another section name</section>" in FREE_DIRECTION_REWRITE_PROMPT
+    _, lm = run_rewrite(REWRITE_TAIL, REWRITTEN)
     controller_prompt = lm.calls[0]
     assert isinstance(controller_prompt, str)
     assert "Write free-form edit directions" in controller_prompt
-    assert "<section>" not in controller_prompt
-    assert "Section inventory" not in controller_prompt
-    assert PROMPT in controller_prompt
+    assert "Section inventory" in controller_prompt
     assert re.findall(r"^- (\S+): ", controller_prompt, re.M) == ["d1", "d2", "d3"]
 
 
 def test_rewrite_draws_one_tail_direction() -> None:
-    """Draw the low-probability direction with the inherited tail draw and record it."""
-    lm = RewriteLM(REWRITE_TAIL, f"```\n{REWRITTEN}\n```")
-    proposal, _ = build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    """Draw the low-probability direction with the inherited tail draw and record its sections."""
+    proposal, _ = run_rewrite(REWRITE_TAIL, REWRITTEN)
     record = proposal.metadata["three_role_actions"][0]
-    assert record["action_choice"] == f"d3@{WHOLE_DOCUMENT_REGION}"
+    assert record["action_choice"] == "d3@Rules"
     assert record["controller_direction"] == "Make the politeness rule warmer."
     sampling = record["controller_sampling"]
     assert sampling["chosen_option"]["id"] == "d3"
-    assert "chosen_section" not in sampling and "section_fallback" not in sampling
+    assert sampling["chosen_sections"] == ["Rules"]
+    assert sampling["section_fallback"] is False
     assert record["editor"] == "document_rewrite"
+    assert record["action_target_section"] == "Rules"
     assert record["attempt_status"] == "completed"
 
 
-def test_rewrite_editor_gets_the_whole_document_and_returns_full_text() -> None:
-    """Make one vanilla instruction-proposal call with the direction and keep its full text."""
-    lm = RewriteLM(REWRITE_TAIL, f"```\n{REWRITTEN}\n```")
-    proposal, _ = build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+def test_rewrite_editor_gets_the_direction_and_sections() -> None:
+    """Make one vanilla instruction-proposal call with the direction and the named sections."""
+    proposal, lm = run_rewrite(REWRITE_TAIL, REWRITTEN)
     assert len(lm.calls) == 2
     rewrite_prompt = lm.calls[1]
     expected = InstructionProposalSignature.prompt_renderer(
         {"current_instruction_doc": PROMPT, "dataset_with_feedback": SYS_REFLECTIVE_DATASET["sys"]}
     )
-    assert rewrite_prompt == expected + REWRITE_DIRECTION_SUFFIX.format(direction="Make the politeness rule warmer.")
-    assert proposal.new_texts == {"sys": REWRITTEN.strip()}
+    assert rewrite_prompt == expected + REWRITE_DIRECTION_SUFFIX.format(
+        direction="Make the politeness rule warmer.", sections="- Rules"
+    )
+    assert proposal.new_texts == {"sys": REWRITTEN}
     assert proposal.prompts["sys"] == rewrite_prompt
     assert proposal.metadata["revision_records"][0]["component"] == "sys"
 
 
-def test_rewrite_uses_the_bound_vanilla_template() -> None:
-    """Render the same per-component template as the vanilla arm."""
-    template = "Doc:\n<curr_param>\nEvidence:\n<side_info>\nReturn the new doc in ``` blocks."
-    lm = RewriteLM(REWRITE_TAIL, f"```\n{REWRITTEN}\n```")
-    strategy = build_rewrite(lm)
-    strategy.bind_reflection_prompt_template({"sys": template})
-    strategy.reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
-    assert str(lm.calls[1]).startswith(f"Doc:\n{PROMPT}\nEvidence:")
+def test_rewrite_keeps_sections_that_are_not_named() -> None:
+    """Take only the named section from the rewrite and keep the parent text elsewhere."""
+    rewritten = REWRITTEN.replace("helper", "expert")
+    proposal, _ = run_rewrite(REWRITE_TAIL, rewritten)
+    assert proposal.new_texts == {"sys": REWRITTEN}
+
+
+def test_rewrite_changes_several_named_sections() -> None:
+    """Splice every named section from one rewrite call."""
+    rewritten = REWRITTEN.replace("helper", "expert")
+    proposal, lm = run_rewrite(rewrite_tail("rules; ## role"), rewritten)
+    assert proposal.new_texts == {"sys": rewritten}
+    assert lm.calls[1].endswith(  # type: ignore[union-attr]
+        REWRITE_DIRECTION_SUFFIX.format(direction="Make the politeness rule warmer.", sections="- Role\n- Rules")
+    )
+    record = proposal.metadata["three_role_actions"][0]
+    assert record["action_choice"] == "d3@Role+Rules"
+    assert record["controller_sampling"]["chosen_sections"] == ["Role", "Rules"]
+
+
+def test_rewrite_unknown_sections_fall_back_to_one_random_section() -> None:
+    """Draw one section uniformly when no named section exists, and flag it."""
+    proposal, _ = run_rewrite(rewrite_tail("Tone"), REWRITTEN)
+    sampling = proposal.metadata["three_role_actions"][0]["controller_sampling"]
+    assert sampling["section_fallback"] is True
+    assert sampling["unknown_sections"] == ["Tone"]
+    assert len(sampling["chosen_sections"]) == 1
+
+
+def test_rewrite_with_unknown_headers_is_dropped() -> None:
+    """Drop a rewrite whose text does not parse into the template sections."""
+    proposal, _ = run_rewrite(REWRITE_TAIL, "## Bogus\nbe kind")
+    record = proposal.metadata["three_role_actions"][0]
+    assert proposal.new_texts == {}
+    assert record["attempt_status"] == "dropped"
+    assert "does not match the document sections" in record["dropped_reason"]
 
 
 def test_unchanged_rewrite_is_dropped() -> None:
-    """Drop a rewrite that returns the parent text."""
-    lm = RewriteLM(REWRITE_TAIL, f"```\n{PROMPT}\n```")
-    proposal, _ = build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    """Drop a rewrite that leaves the named sections as they were."""
+    proposal, _ = run_rewrite(REWRITE_TAIL, PROMPT.replace("helper", "expert"))
     assert proposal.new_texts == {}
     assert proposal.metadata["three_role_actions"][0]["attempt_status"] == "dropped"
     assert proposal.metadata["react_v2_dropped"] == ["sys"]
@@ -393,14 +430,15 @@ def test_rewrite_controller_failure_drops_only_the_job() -> None:
 
 
 def test_rewrite_run_contract_names_the_rewrite_editor() -> None:
-    """Hash the section-free prompt and describe the one-call rewrite instead of the ReAct editor."""
+    """Hash the rewrite prompts and describe the one-call named-section rewrite."""
     contract = build_rewrite(RewriteLM("", "")).run_contract({"sys": PROMPT})
     assert contract["controller"]["factorization"] == "free_direction_rewrite"
     assert contract["controller"]["prompt_sha256"] == prompt_sha256(
         FREE_DIRECTION_REWRITE_PROMPT, DIRECTION_FEEDBACK_GUIDANCE
     )
     assert contract["max_proposer_model_calls"] == 1
-    assert contract["react_execution"]["scope"] == "whole_document"
+    assert contract["react_execution"]["scope"] == "named_sections"
+    assert contract["react_execution"]["version"] == 2
     assert contract["react_execution"]["prompt_sha256"] == prompt_sha256(
         InstructionProposalSignature.default_prompt_template, REWRITE_DIRECTION_SUFFIX
     )

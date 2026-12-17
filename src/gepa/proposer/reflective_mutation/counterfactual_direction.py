@@ -5,9 +5,9 @@
 
 Pass 1 is the counterfactual analysis of :mod:`counterfactual`: decisive steps,
 alternative actions and their lessons. Pass 2 is its verbalized tail draw over
-those ideas; it also names the section that the edit should change. The ReAct
-editor gets the drawn idea as its instruction, in place of the one-shot edit
-pass. When pass 1 yields no ideas, the editor edits a uniformly drawn section
+those ideas; it also names the one or more sections that the edit should
+change. One ReAct editor session gets the drawn idea as its instruction, in
+place of the one-shot edit pass, and edits only those sections. When pass 1 yields no ideas, the editor edits a uniformly drawn section
 without a direction. A non-fatal failure in pass 1 or pass 2 drops only that
 edit job. With a response journal, that failure is recorded at its slot, so a
 resumed iteration replays the same drop instead of calling the model again. The
@@ -36,16 +36,16 @@ from gepa.proposer.reflective_mutation.free_direction import (
     MissingDirectionError,
     SectionedSelector,
     prompt_sha256,
-    resolve_section,
+    resolve_sections,
 )
 from gepa.proposer.reflective_mutation.reflection_lm import StatelessReflectionLM
 from gepa.proposer.reflective_mutation.three_role import _bounded_history_text, _controller_sampling_record
-from gepa.strategies.document_template import EditTarget
+from gepa.strategies.document_template import MULTI_SECTION_JOINER, EditTarget
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.intervention import ControllerChoice
 
 COUNTERFACTUAL_MENU_SOURCE = "counterfactual_ideas"
-COUNTERFACTUAL_DIRECTION_POLICY_VERSION = 1
+COUNTERFACTUAL_DIRECTION_POLICY_VERSION = 2
 NO_IDEAS_OPTION = "no_ideas"
 _T = TypeVar("_T")
 
@@ -57,7 +57,7 @@ def _with_section(template: str) -> str:
         template: The counterfactual selector prompt.
 
     Returns:
-        The prompt with one sentence and one response field for the section.
+        The prompt with one sentence and one response field for the sections.
     """
     rule = "Consider less obvious reflections when the feedback supports them."
     field = "<action>menu_id_here</action>\n"
@@ -65,8 +65,9 @@ def _with_section(template: str) -> str:
         raise ValueError("The counterfactual selector prompt changed; update the section field.")
     return template.replace(
         rule,
-        rule + " In <section>, name the one document section that an edit following the reflection should change.",
-    ).replace(field, field + "<section>section name</section>\n")
+        rule + " In <section>, name the one or more document sections that an edit following the reflection should "
+        "change, separated by semicolons.",
+    ).replace(field, field + "<section>section name; another section name</section>\n")
 
 
 COUNTERFACTUAL_SECTION_SELECTOR_PROMPT = _with_section(COUNTERFACTUAL_SELECTOR_PROMPT)
@@ -76,7 +77,7 @@ IDEA_DIRECTION = EDIT_DIRECTION_SUFFIX[: EDIT_DIRECTION_SUFFIX.index("\n\nWrite 
 
 
 class CounterfactualSectionSelector(SectionedSelector[CounterfactualIdea]):
-    """Pass-2 tail selector over counterfactual ideas that also names a section."""
+    """Pass-2 tail selector over counterfactual ideas that also names sections."""
 
     prompt_template = COUNTERFACTUAL_SECTION_SELECTOR_PROMPT
 
@@ -175,7 +176,8 @@ class CounterfactualDirectionReflectionLM(FreeDirectionReflectionLM):
             "counterfactual_raw_output": _bounded_history_text(raw_output, limit),
         }
         if not ideas:
-            section, _ = resolve_section(template, None, self.rng)
+            sections, _, _ = resolve_sections(template, None, self.rng)
+            section = MULTI_SECTION_JOINER.join(sections)
             sampling = _controller_sampling_record({})
             sampling.update(
                 {
@@ -183,6 +185,8 @@ class CounterfactualDirectionReflectionLM(FreeDirectionReflectionLM):
                     "menu": [],
                     "chosen_option": None,
                     "chosen_section": section,
+                    "chosen_sections": sections,
+                    "unknown_sections": [],
                     "section_fallback": True,
                     "direction_missing": True,
                     "counterfactual_fallback": NO_IDEAS_OPTION,
@@ -212,7 +216,10 @@ class CounterfactualDirectionReflectionLM(FreeDirectionReflectionLM):
         history = selector.history[-1]
         scored = {entry.id: entry for entry in selector.menu}
         chosen = scored.get(idea.menu_id)
-        section, section_fallback = resolve_section(template, chosen.section if chosen else None, self.rng)
+        sections, unknown_sections, section_fallback = resolve_sections(
+            template, chosen.section if chosen else None, self.rng
+        )
+        section = MULTI_SECTION_JOINER.join(sections)
         menu = [
             {
                 **item.to_dict(),
@@ -229,6 +236,8 @@ class CounterfactualDirectionReflectionLM(FreeDirectionReflectionLM):
                 "menu": menu,
                 "chosen_option": next(item for item in menu if item["id"] == idea.menu_id),
                 "chosen_section": section,
+                "chosen_sections": sections,
+                "unknown_sections": unknown_sections,
                 "section_fallback": section_fallback,
                 "direction_missing": False,
                 "selector_fallback": bool(history["fallback"]),
@@ -265,8 +274,8 @@ class CounterfactualDirectionReflectionLM(FreeDirectionReflectionLM):
                 "k": self.k,
                 "k_effective": "min(k, pool_size)",
                 "tau": self.tau,
-                "single_idea_pool": "selector_call_names_section",
-                "empty_pool": "edit_without_direction_in_uniform_section",
-                "selector_parse_failure": "uniform_idea_and_uniform_section",
+                "single_idea_pool": "selector_call_names_sections",
+                "empty_pool": "edit_without_direction_in_one_uniform_section",
+                "selector_parse_failure": "uniform_idea_and_one_uniform_section",
             },
         }

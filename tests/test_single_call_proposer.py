@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from gepa.lm import LM, NativeToolCall, ToolCompletion
-from gepa.proposer.reflective_mutation.react_v2_proposer import MULTI_SECTION_WORDING
+from gepa.proposer.reflective_mutation.react_v2_proposer import MULTI_SECTION_EMPTY_FILL, MULTI_SECTION_WORDING
 from gepa.proposer.reflective_mutation.single_call_proposer import SingleCallProposer
 from gepa.strategies.document_template import TEMPLATES, EditTarget
 from gepa.strategies.edit_tools import EDIT_TOOL_SETS, EditTool
@@ -124,4 +124,9 @@ def test_multi_section_prompt_uses_plural_wording():
     assert all(re.search(re.escape(old) + r"\b", system) is None for old, _ in MULTI_SECTION_WORDING)
     assert "Decode the JSON region string" in system
     assert json.loads(task)["sections_region"] == region
+    assert json.loads(task)["sections_body_characters"] == len("alpha") + len("beta")
+    descriptions = {
+        tool["function"]["name"]: tool["function"]["description"] for tool in lm.complete_with_tools.call_args.args[1]
+    }
+    assert MULTI_SECTION_EMPTY_FILL in descriptions[EditTool.INSERT_TEXT.value]
     assert "section_body" not in json.loads(task)

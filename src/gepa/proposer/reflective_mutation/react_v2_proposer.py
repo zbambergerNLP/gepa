@@ -202,9 +202,27 @@ MULTI_SECTION_BOUNDARY_RULE = (
     "order, and never write another header. Every target and non-empty anchor must come from the region."
 )
 
+MULTI_SECTION_EMPTY_FILL = (
+    "To fill an empty section, anchor on its `## <Section>` header and start the text with a newline."
+)
+
 # Singular phrases in shared editor prompts and their wording for a region of several sections.
 MULTI_SECTION_WORDING: tuple[tuple[str, str], ...] = (
-    ("including when the selected section is empty", "including when a selected section is empty"),
+    (
+        'INSERT_TEXT accepts anchor="" to append with where="after", including when the selected section is empty.',
+        'INSERT_TEXT accepts anchor="" to append with where="after" at the end of the region. '
+        + MULTI_SECTION_EMPTY_FILL,
+    ),
+    (
+        "use an empty anchor to append to the selected region, including an empty section.",
+        "use an empty anchor to append at the end of the selected region. " + MULTI_SECTION_EMPTY_FILL,
+    ),
+    (
+        "INSERT_TEXT accepts an empty anchor to append, including to an empty section.",
+        "INSERT_TEXT accepts an empty anchor to append at the end of the region. " + MULTI_SECTION_EMPTY_FILL,
+    ),
+    ("The selected section is empty.", "The selected sections are empty."),
+    ("cannot apply to an empty section.", "cannot apply to empty sections."),
     ("The selected\nbody is shown", "The selected\nregion is shown"),
     (
         "An empty\nstring means the section has no text. If the selected action cannot apply to that body,",
@@ -580,6 +598,20 @@ class ReActV2Proposer:
         self.logger = logger
         self.text_limits = resolve_text_limits(text_limits)
 
+    def _region_chars(self, edit_target: EditTarget, region: str) -> str:
+        """Describe the character count of a region as the editor prompt shows it.
+
+        Args:
+            edit_target: Controller-selected named section or sections.
+            region: Region text in the format of ``DocumentTemplate.region_text``.
+
+        Returns:
+            The region length for one section, or the summed body length with a
+            ``body`` qualifier for several sections, which is what ``max_chars`` counts.
+        """
+        chars = self.template.region_body_chars(edit_target.sections, region)
+        return f"{chars} body" if len(edit_target.sections) > 1 else str(chars)
+
     def _initial_messages(
         self,
         region_text: str,
@@ -613,7 +645,7 @@ class ReActV2Proposer:
         direct_tool = preferred_tool if preferred_tool is not None and preferred_tool in self.allowed_tools else None
         lowered_tool = _lowered_semantic_tool(preferred_tool, self.allowed_tools)
         if (
-            region_text == ""
+            self.template.region_body_chars(edit_target.sections, region_text) == 0
             and preferred_tool is not None
             and preferred_tool in (EditTool.DELETE_TEXT, EditTool.REPLACE_TEXT, EditTool.MOVE_TEXT)
         ):
@@ -695,7 +727,7 @@ class ReActV2Proposer:
             region=edit_target.section,
             region_label="sections region" if multi_section else "section body",
             controller_direction=json.dumps(controller_direction, ensure_ascii=False),
-            region_chars=len(region_text),
+            region_chars=self._region_chars(edit_target, region_text),
             region_json=json.dumps(region_text, ensure_ascii=False),
             feedback=feedback_summary,
             traces=traces_text,
@@ -857,7 +889,9 @@ class ReActV2Proposer:
                     "type": "function",
                     "function": {
                         "name": tool.value,
-                        "description": _NATIVE_TOOL_DESCRIPTIONS[tool],
+                        "description": multi_section_wording(_NATIVE_TOOL_DESCRIPTIONS[tool])
+                        if len(edit_target.sections) > 1
+                        else _NATIVE_TOOL_DESCRIPTIONS[tool],
                         "parameters": _NATIVE_TOOL_PARAMETERS[tool],
                     },
                 }
@@ -888,7 +922,7 @@ class ReActV2Proposer:
         multi_section = len(edit_target.sections) > 1
         region_noun = "sections" if multi_section else "section"
         current = region_text
-        missing_target = region_text == "" and preferred_tool in (
+        missing_target = self.template.region_body_chars(edit_target.sections, region_text) == 0 and preferred_tool in (
             EditTool.DELETE_TEXT,
             EditTool.REPLACE_TEXT,
             EditTool.MOVE_TEXT,
@@ -1068,8 +1102,8 @@ class ReActV2Proposer:
                     assert lowered_tool is not None
                     raise ReActV2ProtocolError(
                         f"The INSERT_TEXT call does not reproduce one {lowered_tool.value} operation "
-                        f"on the {region_noun} before this pair. Use the exact deleted location for REPLACE_TEXT, or the "
-                        "same destination anchor and placement as MOVE_TEXT."
+                        f"on the {region_noun} before this pair. Use the exact deleted location for REPLACE_TEXT, "
+                        "or the same destination anchor and placement as MOVE_TEXT."
                     )
                 if new_region == current:
                     raise EditApplicationError(f"{tool.value} produced no text change.")
@@ -1087,7 +1121,7 @@ class ReActV2Proposer:
                     f"Use only {'their' if multi_section else 'its'} exact text below, not feedback or traces. "
                     "Correct the call, or emit <finish> explaining why the selected action cannot apply.\n"
                     f"Latest selected {region_noun} {'region' if multi_section else 'body'} "
-                    f"({len(current)} characters; JSON string):\n"
+                    f"({self._region_chars(edit_target, current)} characters; JSON string):\n"
                     f"{json.dumps(current, ensure_ascii=False)}"
                 )
                 steps.append(
@@ -1115,7 +1149,7 @@ class ReActV2Proposer:
             executed_all.extend(executed)
             observation = (
                 f"OK: {tool.value} applied.\n"
-                f"Latest selected region ({len(new_region)} characters; JSON string):\n"
+                f"Latest selected region ({self._region_chars(edit_target, new_region)} characters; JSON string):\n"
                 f"{json.dumps(new_region, ensure_ascii=False)}"
             )
             steps.append(

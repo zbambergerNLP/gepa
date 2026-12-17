@@ -66,14 +66,15 @@ class SingleCallProposer(ReActV2Proposer):
         """Stage the ordered calls and return only a wholly valid revision.
 
         Args:
-            region_text: Complete original body of the selected section.
+            region_text: Complete original region: one section body, or several sections under their headers.
             edit_target: Controller-selected component and section.
             preferred_tool: Tool coupled to the fixed semantic action.
             steering_message: Manifestor instructions for this revision.
             feedback_summary: Training feedback supplied to the optimizer.
             traces_text: Training execution traces.
             branch_history: Earlier edit history from this candidate branch.
-            max_chars: Optional section character limit.
+            max_chars: Optional character limit on the edited body (summed section bodies without headers for
+                several sections).
             controller_direction: The sampled Controller option's rationale,
                 which Manifestor advice must implement without redirecting.
             require_edit: Reject finish-only responses and require a net change
@@ -89,13 +90,16 @@ class SingleCallProposer(ReActV2Proposer):
             raise ValueError("Single-call editing requires the selected action's direct tool in the edit basis.")
         native_complete = getattr(self.lm, "complete_with_tools", None)
         native = callable(native_complete)
+        multi_section = len(edit_target.sections) > 1
         tools = (
             [
                 {
                     "type": "function",
                     "function": {
                         "name": tool.value,
-                        "description": _NATIVE_TOOL_DESCRIPTIONS[tool],
+                        "description": multi_section_wording(_NATIVE_TOOL_DESCRIPTIONS[tool])
+                        if multi_section
+                        else _NATIVE_TOOL_DESCRIPTIONS[tool],
                         "parameters": _NATIVE_TOOL_PARAMETERS[tool],
                     },
                 }
@@ -138,7 +142,6 @@ class SingleCallProposer(ReActV2Proposer):
         observation_rule = (
             "" if require_edit and native else "You will not receive tool observations or a correction turn. "
         )
-        multi_section = len(edit_target.sections) > 1
         document_scope = (
             "Revise only the supplied prompt, exposed as one virtual region without a surrounding header."
             if self.template.is_verbatim
@@ -177,7 +180,9 @@ class SingleCallProposer(ReActV2Proposer):
             {
                 "component": edit_target.component_name,
                 "section": edit_target.section,
-                "sections_region_characters" if multi_section else "section_characters": len(region_text),
+                "sections_body_characters" if multi_section else "section_characters": self.template.region_body_chars(
+                    edit_target.sections, region_text
+                ),
                 "sections_region" if multi_section else "section_body": region_text,
                 "controller_direction": controller_direction,
                 "manifestor_steering": steering_message,
@@ -189,7 +194,7 @@ class SingleCallProposer(ReActV2Proposer):
         )
         messages = [{"role": "system", "content": system}, {"role": "user", "content": task}]
         self.text_limits.check_prompt(messages, tools if native else None)
-        missing_target = not region_text and preferred_tool in {
+        missing_target = self.template.region_body_chars(edit_target.sections, region_text) == 0 and preferred_tool in {
             EditTool.DELETE_TEXT,
             EditTool.REPLACE_TEXT,
             EditTool.MOVE_TEXT,
@@ -275,7 +280,11 @@ class SingleCallProposer(ReActV2Proposer):
                 if tool not in self.allowed_tools or (preferred_tool is not None and tool is not preferred_tool):
                     raise ReActV2ProtocolError(f"{tool.value} violates the selected tool/action constraint.")
                 if missing_target:
-                    raise ReActV2ProtocolError("The selected action cannot apply to an empty section.")
+                    raise ReActV2ProtocolError(
+                        multi_section_wording("The selected action cannot apply to an empty section.")
+                        if multi_section
+                        else "The selected action cannot apply to an empty section."
+                    )
                 current, executed = self._apply_to_region(current, edit_target, args)
                 if max_chars is not None and self.template.region_body_chars(edit_target.sections, current) > max_chars:
                     noun = "sections exceed" if len(edit_target.sections) > 1 else "section exceeds"

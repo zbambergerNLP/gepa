@@ -12,6 +12,7 @@ import pytest
 
 from gepa.lm import NativeToolCall, ToolCompletion
 from gepa.proposer.reflective_mutation.react_v2_proposer import (
+    MULTI_SECTION_EMPTY_FILL,
     MULTI_SECTION_WORDING,
     ReActV2Proposer,
     ReActV2ProtocolError,
@@ -1280,6 +1281,41 @@ def test_multi_section_prompt_uses_plural_wording(basis: str) -> None:
         assert re.search(re.escape(old) + r"\b", plural) is None
         if old in singular:
             assert new in plural
+
+
+def test_multi_section_counts_show_body_characters() -> None:
+    """Show the body character count that max_chars checks for several sections."""
+    _, result = run_two_sections(
+        [tool_call(EditTool.REPLACE_TEXT, target="helper", text="helpers"), "<finish>Done.</finish>"], None
+    )
+    assert f"({len('helpers') + len(RULES_TEXT)} body characters; JSON string)" in result.steps[0].observation
+
+
+def test_multi_section_empty_sections_refuse_targeted_action() -> None:
+    """Refuse a target-needing action when every selected section body is empty."""
+    proposer = ReActV2Proposer(ScriptedLM([]), TEMPLATE, EDIT_TOOL_SETS["broad"])
+    region = TEMPLATE.region_text(TEMPLATE.render({}), ("Role", "Rules"))
+    system = proposer._initial_messages(
+        region, EditTarget("sys", "Role+Rules"), EditTool.REPLACE_TEXT, None, "", "", [], native_tools=False
+    )[0]["content"]
+    assert "The selected sections are empty." in system
+
+
+def test_multi_section_header_anchor_fills_empty_section() -> None:
+    """Fill an empty selected section by anchoring on its header, as the prompt instructs."""
+    document = TEMPLATE.render({"Rules": RULES_TEXT})
+    region = TEMPLATE.region_text(document, ("Role", "Rules"))
+    lm = ScriptedLM(
+        [
+            tool_call(EditTool.INSERT_TEXT, anchor="## Role", where="after", text="\nhelper"),
+            "<finish>Done.</finish>",
+        ]
+    )
+    proposer = ReActV2Proposer(lm, TEMPLATE, EDIT_TOOL_SETS["broad"], max_iterations=2)
+    result = proposer.propose(region, EditTarget("sys", "Role+Rules"), None, None, "", "", [], None)
+    assert MULTI_SECTION_EMPTY_FILL in lm.calls[0][0]["content"]
+    edited = TEMPLATE.parse(TEMPLATE.replace_region(document, ("Role", "Rules"), result.new_text))
+    assert edited["Role"] == "helper" and edited["Rules"] == RULES_TEXT
 
 
 def test_multi_section_error_observation_uses_plural_pronoun() -> None:

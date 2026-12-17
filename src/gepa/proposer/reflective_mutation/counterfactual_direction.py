@@ -7,8 +7,9 @@ Pass 1 is the counterfactual analysis of :mod:`counterfactual`: decisive steps,
 alternative actions and their lessons. Pass 2 is its verbalized tail draw over
 those ideas; it also names the one or more sections that the edit should
 change. One ReAct editor session gets the drawn idea as its instruction, in
-place of the one-shot edit pass, and edits only those sections. When pass 1 yields no ideas, the editor edits a uniformly drawn section
-without a direction. A non-fatal failure in pass 1 or pass 2 drops only that
+place of the one-shot edit pass, and edits only those sections. When pass 1
+yields no ideas, the editor edits a uniformly drawn section without a
+direction. A non-fatal failure in pass 1 or pass 2 drops only that
 edit job. With a response journal, that failure is recorded at its slot, so a
 resumed iteration replays the same drop instead of calling the model again. The
 matched control is ``react_v2 --reflection-level 1``.

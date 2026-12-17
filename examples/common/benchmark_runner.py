@@ -516,7 +516,11 @@ def _starting_baseline(
     directory.parent.mkdir(parents=True, exist_ok=True)
     with (directory.parent / f".{key}.lock").open("a") as lock:
         # Wait for a matched run that evaluates the same baseline, then reuse its saved repetitions.
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Waiting for another run to finish the shared starting baseline {key}.", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         return evaluate_candidate(
             definition,
             definition.seed_candidate,

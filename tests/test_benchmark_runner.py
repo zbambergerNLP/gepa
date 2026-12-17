@@ -160,7 +160,6 @@ def test_shared_baseline_is_evaluated_once_across_run_directories(tmp_path):
     assert len(benchmark.adapter.calls) == 1
 
 
-
 def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_path):
     benchmark = definition(tmp_path)
     identity = {"model": "same", "data": "same"}
@@ -170,7 +169,8 @@ def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_pat
     with (tmp_path / "benchmark-baselines" / benchmark.name / f".{key}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         waiter = threading.Thread(
-            target=lambda: results.append(runner._starting_baseline(benchmark, tmp_path / "budget2", identity, 0))
+            target=lambda: results.append(runner._starting_baseline(benchmark, tmp_path / "budget2", identity, 0)),
+            daemon=True,
         )
         waiter.start()
         waiter.join(0.3)
@@ -178,6 +178,26 @@ def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_pat
     waiter.join(5)
     assert not waiter.is_alive() and len(results) == 1
     assert len(benchmark.adapter.calls) == 1
+
+
+def test_shared_baseline_reuses_repetitions_saved_before_a_matched_run_failed(tmp_path):
+    benchmark = replace(definition(tmp_path), test_repetitions=2)
+    identity = {"model": "same", "data": "same"}
+    evaluate = benchmark.adapter.evaluate
+
+    def fail_on_second_repetition(*args, **kwargs):
+        if benchmark.adapter.calls:
+            raise RuntimeError("holder died")
+        return evaluate(*args, **kwargs)
+
+    benchmark.adapter.evaluate = fail_on_second_repetition
+    with pytest.raises(RuntimeError, match="holder died"):
+        runner._starting_baseline(benchmark, tmp_path / "budget1", identity, 0)
+    assert len(benchmark.adapter.calls) == 1
+    benchmark.adapter.evaluate = evaluate
+    runner._starting_baseline(benchmark, tmp_path / "budget2", identity, 0)
+    assert len(benchmark.adapter.calls) == 2
+
 
 @pytest.mark.parametrize(
     "module_selector, kinds",

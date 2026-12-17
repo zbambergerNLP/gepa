@@ -36,6 +36,7 @@ VARIANT_CASES = [
     ("react_v2_random", ["--reflection-level", "1"]),
     ("react_v2_free_vs", []),
     ("react_v2_free_vs_rewrite", []),
+    ("react_v2_counterfactual", []),
     ("react_v2", ["--proposal-policy", "independent", "--editor-mode", "react"]),
     ("react_v2", ["--proposal-policy", "independent", "--editor-mode", "single_call"]),
     ("react_v2", ["--reflection-level", "1", "--edit-tool-set", "minimal"]),

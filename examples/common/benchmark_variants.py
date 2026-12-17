@@ -16,7 +16,7 @@ from gepa.strategies.proposal_selection import AllImprovements, BestImprovement,
 
 CONDITIONS = ("vanilla", "random", "action", "react_v2_random", "react_v2")
 # Level-1 ReAct V2 arms whose Controller menu is generated, not the fixed catalog.
-DIRECTED_CONDITIONS = ("react_v2_free_vs", "react_v2_free_vs_rewrite")
+DIRECTED_CONDITIONS = ("react_v2_free_vs", "react_v2_free_vs_rewrite", "react_v2_counterfactual")
 FOREST_CONDITIONS = {"react_v2", "react_v2_random", *DIRECTED_CONDITIONS}
 # Selected only by name, so "all" keeps its historical expansion.
 OPT_IN_CONDITIONS = ("counterfactual", *DIRECTED_CONDITIONS)

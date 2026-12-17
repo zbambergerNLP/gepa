@@ -63,6 +63,7 @@ from gepa.proposer.reflective_mutation.counterfactual import (
     CounterfactualReflectionLM,
     counterfactual_policy_contract,
 )
+from gepa.proposer.reflective_mutation.counterfactual_direction import CounterfactualDirectionReflectionLM
 from gepa.proposer.reflective_mutation.free_direction import (
     FreeDirectionReflectionLM,
     FreeDirectionRewriteReflectionLM,
@@ -91,6 +92,7 @@ RUN_CONTRACT_FILENAME = "benchmark-run-contract.json"
 DIRECTED_STRATEGIES: dict[str, type[ThreeRoleReflectionLM]] = {
     "react_v2_free_vs": FreeDirectionReflectionLM,
     "react_v2_free_vs_rewrite": FreeDirectionRewriteReflectionLM,
+    "react_v2_counterfactual": CounterfactualDirectionReflectionLM,
 }
 TemplateFamily = Literal["generic", "openai", "anthropic", "google", "alibaba"]
 

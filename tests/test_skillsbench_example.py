@@ -168,6 +168,11 @@ def test_agent_reasoning_effort_reaches_openhands(harness):
     assert definition.runtime["agent_env"] == {**AGENT_ENV_1214, "LLM_REASONING_EFFORT": "none"}
 
 
+def test_explicit_default_reasoning_effort_keeps_the_run_identity(harness):
+    build, _ = harness
+    assert build("--agent-reasoning-effort", "high").runtime["agent_env"] == AGENT_ENV_1214
+
+
 @pytest.mark.parametrize(
     "extra",
     [

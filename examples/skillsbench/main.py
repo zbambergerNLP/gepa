@@ -42,11 +42,11 @@ COMPONENT = "instruction"
 # BenchFlow's scripted agents: they run without a model and send no model requests.
 SCRIPTED_AGENTS = frozenset({"oracle", "nop"})
 DEEPINFRA_OPENAI_BASE = "https://api.deepinfra.com/v1/openai"
-# BenchFlow sends OpenHands only --model and --agent-env. OpenHands takes no ACP effort option, so the
-# reasoning effort goes through its own LLM_REASONING_EFFORT setting. BenchFlow has no deepinfra
-# provider and does not pass an inherited LLM_BASE_URL, so the DeepInfra base URL goes here too.
+# BenchFlow sends OpenHands only --model and --agent-env. BenchFlow has no deepinfra provider and does
+# not pass an inherited LLM_BASE_URL, so the DeepInfra base URL goes here. agent_env() adds the effort.
 OPENHANDS_AGENT_ENV = {DEEPSEEK_V4_1_FLASH_1214_MODEL: {"LLM_BASE_URL": DEEPINFRA_OPENAI_BASE}}
-# The levels BenchFlow passes to OpenHands as LLM_REASONING_EFFORT. One live call per level on one prompt
+# OpenHands takes no ACP effort option, so the reasoning effort goes through its own LLM_REASONING_EFFORT
+# setting. These are the levels BenchFlow passes to OpenHands. One live call per level on one prompt
 # (December 16, 2026): DeepSeek-V4.1-Flash-1214 on DeepInfra gave about 5,000 reasoning tokens at low and at
 # high, and 0 at none. medium and xhigh were not measured.
 AGENT_REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh")
@@ -74,7 +74,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--agent-reasoning-effort",
         choices=AGENT_REASONING_EFFORTS,
         help=(
-            f"LLM_REASONING_EFFORT for an OpenHands agent on a DeepInfra model (default "
+            f"LLM_REASONING_EFFORT for an OpenHands agent on {DEEPSEEK_V4_1_FLASH_1214_MODEL} (default "
             f"{DEFAULT_AGENT_REASONING_EFFORT}); none turns thinking off. Refused for any other agent or model"
         ),
     )

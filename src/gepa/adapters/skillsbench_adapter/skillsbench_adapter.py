@@ -475,6 +475,12 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
         # start failure would hide what the agent did (for example an out-of-memory kill).
         newest_first = sorted(matches, key=lambda p: (p / "result.json").stat().st_mtime, reverse=True)
         results = [json.loads((p / "result.json").read_text()) for p in newest_first]
+        if all(_attempt_decision(p) == "retried" for p in newest_first):
+            # BenchFlow retried every attempt but kept none, so it stopped before the task finished.
+            return (
+                f"BenchFlow stopped before it kept an attempt of task {task_id!r} in {job_dir} "
+                f"(exit code {completed.returncode})"
+            )
         for rollout_dir, result in zip(newest_first, results, strict=True):
             if not _sandbox_failed_before_agent(result):
                 return rollout_dir
@@ -598,13 +604,17 @@ _RETRIED_NOTE = (
 )
 
 
+def _attempt_decision(rollout_dir: Path) -> str | None:
+    """Return BenchFlow's decision for an attempt ("final" or "retried"), or None without a record."""
+    try:
+        return json.loads((rollout_dir / "attempt-decision.json").read_text()).get("decision")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _benchflow_retried(rollout_dir: Path, task_id: str) -> bool:
     """Return True when BenchFlow retried this attempt, so it is not the trial's final result."""
-    try:
-        decision = json.loads((rollout_dir / "attempt-decision.json").read_text()).get("decision")
-    except (OSError, ValueError, AttributeError):
-        decision = None
-    if decision == "retried":
+    if _attempt_decision(rollout_dir) == "retried":
         return True
     # Without a decision record, a newer rollout of the task shows that BenchFlow tried again.
     mtime = (rollout_dir / "result.json").stat().st_mtime

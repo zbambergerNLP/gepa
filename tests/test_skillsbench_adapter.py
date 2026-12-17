@@ -423,20 +423,49 @@ def test_rewarded_attempt_that_benchflow_retried_scores_zero(tmp_path, skillsben
     assert result.outputs[0]["error"].startswith("agent went idle\nBenchFlow retried this attempt")
 
 
-def test_attempt_that_benchflow_marked_retried_scores_zero_without_a_newer_result(tmp_path, skillsbench):
+def test_job_that_stopped_after_a_retried_attempt_is_run_again(tmp_path, skillsbench):
     adapter, _ = _adapter(tmp_path, skillsbench, {})
+    calls = []
 
-    def retried_then_killed(command):
+    def retried_then_killed_then_scored(command):
+        calls.append(command)
         job_dir = adapter.config.jobs_dir / _value_after(command, "--job-name")[0]
-        _write_rollout(job_dir, "a", reward=1.0, error=None, suffix="retried")
-        (job_dir / "a__retried" / "attempt-decision.json").write_text(json.dumps({"decision": "retried"}))
-        (job_dir / "a__killed").mkdir()  # BenchFlow stopped before this attempt wrote result.json.
+        if len(calls) == 1:
+            _write_rollout(job_dir, "a", reward=1.0, error=None, suffix="retried")
+            (job_dir / "a__retried" / "attempt-decision.json").write_text(json.dumps({"decision": "retried"}))
+            (job_dir / "a__killed").mkdir()  # BenchFlow stopped before this attempt wrote result.json.
+        else:
+            _write_rollout(job_dir, "a", reward=1.0, error=None, suffix="second")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
-    adapter._runner = retried_then_killed
+    adapter._runner = retried_then_killed_then_scored
     result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
-    assert result.scores == [0.0]
-    assert result.outputs[0]["error"].startswith("BenchFlow retried this attempt")
+    # BenchFlow kept no attempt, so the task runs again instead of scoring 0.0.
+    assert len(calls) == 2
+    assert result.scores == [1.0]
+    assert result.outputs[0]["rollout_dir"].endswith("a__second")
+
+
+def test_retried_attempt_then_scored_final_attempt_keeps_the_final_reward(tmp_path, skillsbench):
+    adapter, _ = _adapter(tmp_path, skillsbench, {})
+    calls = []
+
+    def retried_then_final(command):
+        calls.append(command)
+        job_dir = adapter.config.jobs_dir / _value_after(command, "--job-name")[0]
+        _write_rollout(job_dir, "a", reward=0.0, error="agent went idle", suffix="retried")
+        (job_dir / "a__retried" / "attempt-decision.json").write_text(json.dumps({"decision": "retried"}))
+        os.utime(job_dir / "a__retried" / "result.json", (1_000_000, 1_000_000))
+        _write_rollout(job_dir, "a", reward=1.0, error=None, suffix="final")
+        (job_dir / "a__final" / "attempt-decision.json").write_text(json.dumps({"decision": "final"}))
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    adapter._runner = retried_then_final
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    assert len(calls) == 1
+    assert result.scores == [1.0]
+    assert result.outputs[0]["rollout_dir"].endswith("a__final")
+    assert result.outputs[0]["error"] is None
 
 
 def test_attempt_that_benchflow_marked_final_keeps_its_reward(tmp_path, skillsbench):

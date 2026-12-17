@@ -244,8 +244,14 @@ class SkillsBenchConfig:
             value wins, and the adapter reads results from its own job folder.
         max_trace_chars: Character limit for the agent trace in reflection feedback.
         missing_result_retries: How many more ``bench eval run`` calls a task gets when BenchFlow
-            writes no result for it, for example when Docker does not answer. A task that still has
-            no result scores 0.0, and its output and trajectory carry BenchFlow's output as the error.
+            writes no result for it, for example when Docker does not answer, or when its sandbox
+            failed before the agent started (an unscored result with no tool calls, model tokens,
+            model reply, verifier result or agent timing, for example a failed image build). A task
+            also runs again when BenchFlow marked every attempt "retried" and so kept none. A task
+            that still has no result scores 0.0, and its output and trajectory carry BenchFlow's
+            error as the error. An attempt that BenchFlow retried scores 0.0, even with a reward. When an
+            earlier attempt that BenchFlow retried reached the agent, the task does not run again: it
+            scores 0.0, and reflection gets that attempt's trace.
     """
 
     agent: str
@@ -362,7 +368,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
         for task_id in task_ids:
             rollout_dir, skills = rollouts[task_id]
             if isinstance(rollout_dir, str):
-                # BenchFlow wrote no result, so the task counts as failed.
+                # BenchFlow wrote no result, or the sandbox failed before the agent, so the task counts as failed.
                 outputs.append(
                     {
                         "task_id": task_id,
@@ -380,12 +386,18 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 continue
             result = json.loads((rollout_dir / "result.json").read_text())
             reward = (result.get("rewards") or {}).get("reward")
-            error = result.get("error") or result.get("verifier_error")
+            error = _result_error(result)
+            if _benchflow_retried(rollout_dir, task_id):
+                # BenchFlow does not count a retried attempt, and its later attempt failed before it gave a
+                # score. So the task scores 0.0 as in BenchFlow's summary. This attempt still gives reflection
+                # the trace and error of the agent's work, and the note says why the reward does not count.
+                reward = None
+                error = f"{error}\n{_RETRIED_NOTE}" if error else _RETRIED_NOTE
             outputs.append(
                 {
                     "task_id": task_id,
                     "reward": reward,
-                    "error": None if error is None else str(error),
+                    "error": error,
                     "rollout_dir": str(rollout_dir),
                     "elapsed_seconds": _elapsed_seconds(result),
                     "skills": [s.label(task_id) for s in skills],
@@ -407,7 +419,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
         )
 
     def _run_group(self, group: _Group, instruction: str) -> dict[str, Path | str]:
-        """Run one group and return each task's rollout folder, or the error when BenchFlow wrote no result."""
+        """Run one group and return each task's rollout folder, or the error when there is no usable result."""
         job_name = f"gepa-{uuid.uuid4().hex[:12]}"
         skills_dir = Path(self.config.jobs_dir) / f"{job_name}.skills" if group.skills else None
         try:
@@ -442,7 +454,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 if not pending:
                     break
                 logger.warning(
-                    "SkillsBench attempt %d wrote no result for %s: %s",
+                    "SkillsBench attempt %d got no usable result for %s: %s",
                     attempt + 1,
                     ", ".join(pending),
                     found[pending[0]],
@@ -455,16 +467,38 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
 
     @staticmethod
     def _find_rollout(job_dir: Path, task_id: str, completed: subprocess.CompletedProcess) -> Path | str:
-        """Return the newest rollout folder of a task, or an error message when there is none."""
+        """Return BenchFlow's final attempt, else the newest one, that reached the agent; or an error message."""
         matches = sorted(p.parent for p in job_dir.glob(f"{task_id}__*/result.json"))
+        detail = clip_text((completed.stderr or "") + (completed.stdout or ""), 2_000, head_and_tail=True)
         if not matches:
-            detail = clip_text((completed.stderr or "") + (completed.stdout or ""), 2_000, head_and_tail=True)
             return (
                 f"BenchFlow wrote no result for task {task_id!r} in {job_dir} "
                 f"(exit code {completed.returncode}): {detail}"
             )
-        # Retries write more rollout folders; the newest one holds the final attempt.
-        return max(matches, key=lambda p: (p / "result.json").stat().st_mtime)
+        # Retries write more rollout folders. Use BenchFlow's "final" attempt, then the newest one, that
+        # reached the agent, because a later start failure would hide what the agent did (for example an
+        # out-of-memory kill).
+        newest_first = sorted(
+            matches,
+            key=lambda p: (_attempt_decision(p) == "final", (p / "result.json").stat().st_mtime),
+            reverse=True,
+        )
+        results = [json.loads((p / "result.json").read_text()) for p in newest_first]
+        if all(_attempt_decision(p) == "retried" for p in newest_first):
+            # BenchFlow retried every attempt but kept none, so it stopped before the task finished.
+            return (
+                f"BenchFlow stopped before it kept an attempt of task {task_id!r} in {job_dir} "
+                f"(exit code {completed.returncode}): {detail}"
+            )
+        for rollout_dir, result in zip(newest_first, results, strict=True):
+            if not _sandbox_failed_before_agent(result):
+                return rollout_dir
+        # No attempt reached the agent, so another attempt gives it no second chance at the task.
+        error = clip_text(_result_error(results[0]) or "no error recorded", 2_000, head_and_tail=True)
+        return (
+            f"BenchFlow could not start task {task_id!r} in {job_dir} "
+            f"({results[0].get('error_category') or 'no category'}): {error}"
+        )
 
     def _missing_trajectory(
         self, task_id: str, error: str, skills: Sequence[Skill], unknown: list[str]
@@ -568,6 +602,64 @@ def _feedback(trajectory: SkillsBenchTrajectory) -> str:
     if trajectory["unknown_skills"]:
         lines.append(f"These skill names match no skill and were ignored: {', '.join(trajectory['unknown_skills'])}.")
     return "\n".join(lines)
+
+
+_AGENT_WORK_FIELDS = ("n_input_tokens", "n_output_tokens", "n_cache_read_tokens", "total_tokens")
+
+
+_RETRIED_NOTE = (
+    "BenchFlow retried this attempt, so its reward does not count. "
+    "The later attempt failed before it gave a score (for example, the sandbox did not start)."
+)
+
+
+def _attempt_decision(rollout_dir: Path) -> str | None:
+    """Return BenchFlow's decision for an attempt ("final" or "retried"), or None without a record."""
+    try:
+        return json.loads((rollout_dir / "attempt-decision.json").read_text()).get("decision")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _benchflow_retried(rollout_dir: Path, task_id: str) -> bool:
+    """Return True when BenchFlow retried this attempt, so it is not the trial's final result."""
+    decision = _attempt_decision(rollout_dir)
+    if decision is not None:
+        return decision == "retried"
+    # Without a decision record, a newer rollout of the task shows that BenchFlow tried again.
+    mtime = (rollout_dir / "result.json").stat().st_mtime
+    return any(f.stat().st_mtime > mtime for f in rollout_dir.parent.glob(f"{task_id}__*/result.json"))
+
+
+def _sandbox_failed_before_agent(result: Mapping[str, Any]) -> bool:
+    """Return True for an unscored trial with no tool call, tokens, model reply, verifier result or agent timing."""
+    if result.get("rewards") is not None or result.get("n_tool_calls"):
+        return False
+    # The verifier runs only after the agent phase. BenchFlow times agent_setup once an ACP agent connects,
+    # and agent_execution once a scripted agent (oracle, nop) ran. Scripted agents leave no tool calls or
+    # tokens, so these fields are the only sign that they ran.
+    timing = result.get("timing") or {}
+    if (
+        result.get("verifier_error")
+        or result.get("verifier_status")
+        or "agent_setup" in timing
+        or "agent_execution" in timing
+    ):
+        return False
+    agent_result = result.get("agent_result") or {}
+    if any(result.get(field) or agent_result.get(field) for field in _AGENT_WORK_FIELDS):
+        return False
+    outcome = result.get("agent_outcome") or {}
+    return not (outcome.get("http_status_counts") or outcome.get("last_http_status"))
+
+
+def _result_error(result: Mapping[str, Any]) -> str | None:
+    """Return the trial error, with a plain note when the kernel killed a process for memory."""
+    error = result.get("error") or result.get("verifier_error")
+    if (result.get("transport_error_info") or {}).get("oom_kills"):
+        note = "The sandbox ran out of memory: the kernel killed a process at the task's memory limit."
+        return f"{error}\n{note}" if error else note
+    return None if error is None else str(error)
 
 
 def _elapsed_seconds(result: Mapping[str, Any]) -> float:

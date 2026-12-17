@@ -208,7 +208,7 @@ Region: {region}
 ## Controller direction (verbatim rationale as a JSON string, or null when unavailable)
 {controller_direction}
 
-## Current selected section body ({region_chars} characters; JSON string)
+## Current selected {region_label} ({region_chars} characters; JSON string)
 {region_json}
 
 ## Failure feedback
@@ -655,14 +655,13 @@ class ReActV2Proposer:
         task = REACT_V2_TASK_PROMPT.format(
             component=edit_target.component_name,
             region=edit_target.section,
+            region_label="sections region" if multi_section else "section body",
             controller_direction=json.dumps(controller_direction, ensure_ascii=False),
             region_chars=len(region_text),
             region_json=json.dumps(region_text, ensure_ascii=False),
             feedback=feedback_summary,
             traces=traces_text,
         )
-        if multi_section:
-            task = task.replace("## Current selected section body (", "## Current selected sections region (", 1)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
         validated_history = _validated_branch_history(branch_history)
         model = getattr(self.lm, "model", "")

@@ -270,7 +270,7 @@ class SingleCallProposer(ReActV2Proposer):
                 if missing_target:
                     raise ReActV2ProtocolError("The selected action cannot apply to an empty section.")
                 current, executed = self._apply_to_region(current, edit_target, args)
-                if max_chars is not None and len(current) > max_chars:
+                if max_chars is not None and self.template.region_body_chars(edit_target.sections, current) > max_chars:
                     raise EditApplicationError(f"Edited section exceeds max_chars={max_chars}.")
                 executed_all.extend(executed)
                 steps.append(

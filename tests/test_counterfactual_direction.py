@@ -233,6 +233,8 @@ def test_idea_can_name_several_sections() -> None:
     assert "Revise only the selected sections" in system
     assert "You receive only one section body" not in system
     assert json.dumps("## Role\nhelper\n\n## Rules\n- be nice\n- be brief\n") in task
+    assert "## Current selected sections region (" in task
+    assert "## Current selected section body (" not in task
     template = build(ScriptedLM("", "", [])).templates["system_prompt"]
     assert template.parse(proposal.new_texts["sys"]) == {
         **template.parse(PROMPT),

@@ -90,3 +90,18 @@ def test_text_protocol_also_completes_without_a_finish_turn():
     result = editor.propose("alpha", EditTarget("sys", "Rules"), EditTool.REPLACE_TEXT, None, "", "", [], None)
     assert result.changed and result.new_text == "beta"
     assert lm.call_count == 1
+
+
+def test_multi_section_limit_counts_only_body_text():
+    """Count section bodies, not headers, against max_chars for a multi-section region."""
+    template = TEMPLATES["system_prompt"]
+    first, second = list(template.sections)[:2]
+    region = f"## {first}\nalpha\n\n## {second}\nbeta\n"
+    lm = Mock(spec=LM)
+    lm.complete_with_tools.return_value = ToolCompletion(
+        "", (native(EditTool.REPLACE_TEXT, target="alpha", text="gamma"),)
+    )
+    editor = SingleCallProposer(lm, template, EDIT_TOOL_SETS["broad"])
+    target = EditTarget("sys", f"{first}+{second}")
+    result = editor.propose(region, target, EditTool.REPLACE_TEXT, "Revise", "", "", [], len("gammabeta"))
+    assert result.changed and result.new_text == region.replace("alpha", "gamma")

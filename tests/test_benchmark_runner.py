@@ -160,7 +160,7 @@ def test_shared_baseline_is_evaluated_once_across_run_directories(tmp_path):
     assert len(benchmark.adapter.calls) == 1
 
 
-def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_path):
+def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_path, capsys):
     benchmark = definition(tmp_path)
     identity = {"model": "same", "data": "same"}
     runner._starting_baseline(benchmark, tmp_path / "budget1", identity, 0)
@@ -178,9 +178,10 @@ def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_pat
     waiter.join(5)
     assert not waiter.is_alive() and len(results) == 1
     assert len(benchmark.adapter.calls) == 1
+    assert "Waiting for another run to finish the shared starting baseline" in capsys.readouterr().out
 
 
-def test_shared_baseline_reuses_repetitions_saved_before_a_matched_run_failed(tmp_path):
+def test_shared_baseline_evaluates_only_the_repetitions_a_failed_run_did_not_save(tmp_path):
     benchmark = replace(definition(tmp_path), test_repetitions=2)
     identity = {"model": "same", "data": "same"}
     evaluate = benchmark.adapter.evaluate

@@ -1,11 +1,13 @@
 """Verify atomic single-response editing without semantic correction requests."""
 
 import json
+import re
 from unittest.mock import Mock
 
 import pytest
 
 from gepa.lm import LM, NativeToolCall, ToolCompletion
+from gepa.proposer.reflective_mutation.react_v2_proposer import MULTI_SECTION_WORDING
 from gepa.proposer.reflective_mutation.single_call_proposer import SingleCallProposer
 from gepa.strategies.document_template import TEMPLATES, EditTarget
 from gepa.strategies.edit_tools import EDIT_TOOL_SETS, EditTool
@@ -105,3 +107,21 @@ def test_multi_section_limit_counts_only_body_text():
     target = EditTarget("sys", f"{first}+{second}")
     result = editor.propose(region, target, EditTool.REPLACE_TEXT, "Revise", "", "", [], len("gammabeta"))
     assert result.changed and result.new_text == region.replace("alpha", "gamma")
+
+
+def test_multi_section_prompt_uses_plural_wording():
+    """Describe a multi-section region in plural words and region task keys."""
+    template = TEMPLATES["system_prompt"]
+    first, second = list(template.sections)[:2]
+    region = f"## {first}\nalpha\n\n## {second}\nbeta\n"
+    lm = Mock(spec=LM)
+    lm.complete_with_tools.return_value = ToolCompletion(
+        "", (native(EditTool.REPLACE_TEXT, target="alpha", text="gamma"),)
+    )
+    editor = SingleCallProposer(lm, template, EDIT_TOOL_SETS["broad"])
+    editor.propose(region, EditTarget("sys", f"{first}+{second}"), None, "Revise", "", "", [], None)
+    system, task = (message["content"] for message in lm.complete_with_tools.call_args.args[0])
+    assert all(re.search(re.escape(old) + r"\b", system) is None for old, _ in MULTI_SECTION_WORDING)
+    assert "Decode the JSON region string" in system
+    assert json.loads(task)["sections_region"] == region
+    assert "section_body" not in json.loads(task)

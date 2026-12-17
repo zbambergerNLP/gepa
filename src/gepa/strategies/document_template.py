@@ -52,11 +52,12 @@ Return only the restructured document, inside <document></document> tags.
 
 @dataclass(frozen=True)
 class EditTarget:
-    """One named section of a candidate component that an edit may modify.
+    """One or more named sections of a candidate component that an edit may modify.
 
     Attributes:
         component_name: Name of the candidate component the region belongs to.
-        section: Non-empty template section addressed by the edit.
+        section: Non-empty template section addressed by the edit, or several section names
+            joined by ``MULTI_SECTION_JOINER`` (for example ``"Role+Rules"``).
         label: Component-scoped section label used in menus and history.
 
     Raises:

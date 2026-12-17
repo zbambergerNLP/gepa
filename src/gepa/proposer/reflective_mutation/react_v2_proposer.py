@@ -68,7 +68,8 @@ class ReActV2Result:
     """Outcome of one ReAct V2 proposal.
 
     Attributes:
-        new_text: Edited section body, or the untouched body when the proposal is dropped.
+        new_text: Edited region (one section body, or several sections under their headers), or the
+            untouched region when the proposal is dropped.
         changed: Whether a completed proposal changed the component.
         executed_edit: Atomic insert/delete log across all successful tool calls.
         iterations: Assistant turns consumed.
@@ -200,6 +201,39 @@ MULTI_SECTION_BOUNDARY_RULE = (
     "The harness owns the rest of the document. Keep each `## <Section>` header of the region once and in its "
     "order, and never write another header. Every target and non-empty anchor must come from the region."
 )
+
+# Singular phrases in shared editor prompts and their wording for a region of several sections.
+MULTI_SECTION_WORDING: tuple[tuple[str, str], ...] = (
+    ("including when the selected section is empty", "including when a selected section is empty"),
+    ("The selected\nbody is shown", "The selected\nregion is shown"),
+    (
+        "An empty\nstring means the section has no text. If the selected action cannot apply to that body,",
+        "An empty\nsection has no text under its header. If the selected action cannot apply to that region,",
+    ),
+    ("within the selected section", "within the selected sections"),
+    ("within this selected section", "within these selected sections"),
+    ("within this section", "within these sections"),
+    ("the original section", "the original sections"),
+    ("to a temporary section", "to a temporary copy of the region"),
+    ("match the section as it will exist", "match the region as it will exist"),
+    ("Decode the JSON section string", "Decode the JSON region string"),
+    ("Keep the same action, section and", "Keep the same action, sections and"),
+)
+
+
+def multi_section_wording(text: str) -> str:
+    """Rewrite singular editor-prompt phrases for a region of several sections.
+
+    Args:
+        text: Prompt text written for one selected section.
+
+    Returns:
+        The same text with each phrase in ``MULTI_SECTION_WORDING`` made plural.
+    """
+    for singular, plural in MULTI_SECTION_WORDING:
+        text = text.replace(singular, plural)
+    return text
+
 
 REACT_V2_TASK_PROMPT = """\
 ## Selected component and region
@@ -562,7 +596,8 @@ class ReActV2Proposer:
         """Build the conversation prefix with steering in the user task.
 
         Args:
-            region_text: Complete body of the Controller-selected section.
+            region_text: Complete Controller-selected region: one section body, or several sections
+                under their headers.
             edit_target: Controller-selected region.
             preferred_tool: Tool directly coupled to a semantic action, if any.
             steering_message: Manifested semantic steering text.
@@ -653,6 +688,8 @@ class ReActV2Proposer:
             completion_rule=completion_rule,
         )
         system += "\n" + GENERALIZATION_GUIDANCE + "\n" + CONTROLLER_AUTHORITY_GUIDANCE
+        if multi_section:
+            system = multi_section_wording(system)
         task = REACT_V2_TASK_PROMPT.format(
             component=edit_target.component_name,
             region=edit_target.section,
@@ -789,15 +826,17 @@ class ReActV2Proposer:
         """Run ReAct V2 until explicit finish succeeds or a configured limit ends it.
 
         Args:
-            region_text: Complete body of the Controller-selected section.
-            edit_target: Controller-selected named section.
+            region_text: Complete Controller-selected region: one section body, or several sections
+                under their headers.
+            edit_target: Controller-selected named section or sections.
             preferred_tool: Direct tool coupled to the semantic action. ``None``
                 means the proposer is operating directly over the configured basis.
             steering_message: Manifestor steering delivered as part of the user task.
             feedback_summary: Minibatch failure feedback.
             traces_text: Execution traces grounding the revision.
             branch_history: User/assistant messages from this parent candidate's lineage only.
-            max_chars: Maximum completed section-body length, or ``None`` for no limit.
+            max_chars: Maximum completed body length (summed section bodies without headers for several
+                sections), or ``None`` for no limit.
             controller_direction: Rationale for the sampled Controller option,
                 supplied independently of Manifestor steering.
 
@@ -1017,7 +1056,7 @@ class ReActV2Proposer:
                         expected_region, _ = self._apply_to_region(lowering_region, edit_target, direct_args)
                         if expected_region == lowering_region:
                             raise ReActV2ProtocolError(
-                                f"The {lowered_tool.value} lowering must change the section before this pair; "
+                                f"The {lowered_tool.value} lowering must change the {region_noun} before this pair; "
                                 "choose a distinct replacement or MOVE_TEXT destination."
                             )
                 if self.max_tool_calls is not None and valid_calls >= self.max_tool_calls:
@@ -1029,7 +1068,7 @@ class ReActV2Proposer:
                     assert lowered_tool is not None
                     raise ReActV2ProtocolError(
                         f"The INSERT_TEXT call does not reproduce one {lowered_tool.value} operation "
-                        "on the section before this pair. Use the exact deleted location for REPLACE_TEXT, or the "
+                        f"on the {region_noun} before this pair. Use the exact deleted location for REPLACE_TEXT, or the "
                         "same destination anchor and placement as MOVE_TEXT."
                     )
                 if new_region == current:
@@ -1045,7 +1084,7 @@ class ReActV2Proposer:
                 error = str(exc)
                 observation = (
                     f"ERROR: {error}\nThe selected {region_noun} {'are' if multi_section else 'is'} unchanged. "
-                    "Use only its exact text below, not feedback or traces. "
+                    f"Use only {'their' if multi_section else 'its'} exact text below, not feedback or traces. "
                     "Correct the call, or emit <finish> explaining why the selected action cannot apply.\n"
                     f"Latest selected {region_noun} {'region' if multi_section else 'body'} "
                     f"({len(current)} characters; JSON string):\n"

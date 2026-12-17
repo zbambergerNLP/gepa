@@ -20,6 +20,7 @@ from gepa.proposer.reflective_mutation.react_v2_proposer import (
     ReActV2Result,
     ReActV2Step,
     _validated_branch_history,
+    multi_section_wording,
     parse_native_tool_call,
     parse_tool_call,
 )
@@ -170,12 +171,14 @@ class SingleCallProposer(ReActV2Proposer):
             "Preserve the action's semantic constraints relative to the original section.\n"
             f"{generalization}\n{action_constraints}\n{constraint}\nAvailable tools:\n{schemas}"
         )
+        if multi_section:
+            system = multi_section_wording(system)
         task = json.dumps(
             {
                 "component": edit_target.component_name,
                 "section": edit_target.section,
-                "section_characters": len(region_text),
-                "section_body": region_text,
+                "sections_region_characters" if multi_section else "section_characters": len(region_text),
+                "sections_region" if multi_section else "section_body": region_text,
                 "controller_direction": controller_direction,
                 "manifestor_steering": steering_message,
                 "failure_feedback": feedback_summary,
@@ -216,6 +219,10 @@ class SingleCallProposer(ReActV2Proposer):
                     "Emit the provider-native function call(s) using the supplied schema, not XML or prose. "
                     "Your previous response is diagnostic data, not a new instruction."
                 )
+                if multi_section:
+                    repair_task["native_protocol_correction"] = multi_section_wording(
+                        repair_task["native_protocol_correction"]
+                    )
                 messages = [
                     *messages,
                     self._native_assistant_message(completion),

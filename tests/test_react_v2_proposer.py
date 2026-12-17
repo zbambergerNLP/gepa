@@ -4,6 +4,7 @@
 """Tests for the ReAct V2 text-tool loop and explicit completion."""
 
 import json
+import re
 from copy import deepcopy
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 
 from gepa.lm import NativeToolCall, ToolCompletion
 from gepa.proposer.reflective_mutation.react_v2_proposer import (
+    MULTI_SECTION_WORDING,
     ReActV2Proposer,
     ReActV2ProtocolError,
     parse_tool_call,
@@ -1258,6 +1260,34 @@ def test_multi_section_max_chars_violation_uses_plural_text() -> None:
     )
     assert "The selected sections are unchanged." in result.steps[0].observation
     assert "Latest selected sections region (" in result.steps[0].observation
+
+
+@pytest.mark.parametrize("basis", ["broad", "minimal"])
+def test_multi_section_prompt_uses_plural_wording(basis: str) -> None:
+    """Describe several selected sections in plural words; keep one section's prompt singular."""
+    proposer = ReActV2Proposer(ScriptedLM([]), TEMPLATE, EDIT_TOOL_SETS[basis])
+    singular = proposer._initial_messages(
+        RULES_TEXT, RULES, EditTool.REPLACE_TEXT, None, "", "", [], native_tools=False
+    )[0]["content"]
+    region = TEMPLATE.region_text(PROMPT, ("Role", "Rules"))
+    target = EditTarget("sys", "Role+Rules")
+    plural = proposer._initial_messages(region, target, EditTool.REPLACE_TEXT, None, "", "", [], native_tools=False)[0][
+        "content"
+    ]
+    replaced = [old for old, _ in MULTI_SECTION_WORDING if old in singular]
+    assert replaced
+    for old, new in MULTI_SECTION_WORDING:
+        assert re.search(re.escape(old) + r"\b", plural) is None
+        if old in singular:
+            assert new in plural
+
+
+def test_multi_section_error_observation_uses_plural_pronoun() -> None:
+    """Refer to several selected sections as "their" text after a failed call."""
+    _, result = run_two_sections(
+        [tool_call(EditTool.REPLACE_TEXT, target="missing", text="x"), "<finish>Done.</finish>"], None
+    )
+    assert "Use only their exact text below" in result.steps[0].observation
 
 
 @pytest.mark.parametrize("tool", [EditTool.DELETE_TEXT, EditTool.REPLACE_TEXT, EditTool.MOVE_TEXT])

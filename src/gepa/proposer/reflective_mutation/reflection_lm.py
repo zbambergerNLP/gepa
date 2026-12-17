@@ -154,9 +154,9 @@ class StatelessReflectionLM:
         """
         self.lm = lm
         self.text_limits = resolve_text_limits(
-            text_limits
-            if text_limits is not None
-            else (action_selector.text_limits if isinstance(action_selector, VerbalizedActionSelector) else None)
+            text_limits if text_limits is not None else (
+                action_selector.text_limits if isinstance(action_selector, VerbalizedActionSelector) else None
+            )
         )
         if isinstance(action_selector, VerbalizedActionSelector):
             action_selector.text_limits = self.text_limits
@@ -369,9 +369,13 @@ class StatelessReflectionLM:
             except (LMRequestExhaustedError, ProviderIdentityMismatchError, ResponseJournalError):
                 raise
             except LMProviderError as exc:
-                self._log(f"Batched reflection completion failed ({exc}); retrying its selected actions individually.")
+                self._log(
+                    f"Batched reflection completion failed ({exc}); retrying its selected actions individually."
+                )
             except Exception as exc:
-                self._log(f"Batched reflection completion failed ({exc}); retrying its selected actions individually.")
+                self._log(
+                    f"Batched reflection completion failed ({exc}); retrying its selected actions individually."
+                )
         outputs: list[str | None] = []
         for index, prompt in enumerate(prompts):
             try:

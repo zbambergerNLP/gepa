@@ -455,6 +455,29 @@ def test_verbatim_rewrite_that_only_strips_whitespace_is_dropped() -> None:
     assert proposal.metadata["three_role_actions"][0]["attempt_status"] == "dropped"
 
 
+def test_verbatim_rewrite_accepts_an_empty_rewrite() -> None:
+    """Keep main's behavior: an empty verbatim rewrite is a change, not a drop."""
+    proposal, _ = run_verbatim_rewrite("Do the task.\n", "")
+    assert proposal.new_texts == {"sys": ""}
+
+
+def test_verbatim_rewrite_controller_sees_the_raw_text() -> None:
+    """Show the raw verbatim text to the Controller and pick its one section without a draw."""
+    reflections = []
+    for requested in ("Tone", "Instructions"):
+        lm = RewriteLM(rewrite_tail(requested), "```\nDo the task well.\n```")
+        reflection = build_rewrite(lm, templates={"system_prompt": VerbatimPromptTemplate()})
+        proposal, _ = reflection.reflect({"sys": "Do the task.\n"}, SYS_REFLECTIVE_DATASET, ["sys"])
+        assert "## Instructions" not in lm.calls[0]  # type: ignore[operator]
+        assert "Do the task." in lm.calls[0]  # type: ignore[operator]
+        sampling = proposal.metadata["three_role_actions"][0]["controller_sampling"]
+        assert sampling["chosen_sections"] == ["Instructions"]
+        assert sampling["unknown_sections"] == [] and sampling["section_fallback"] is False
+        reflections.append(reflection)
+    # An unknown name uses no extra RNG draw.
+    assert reflections[0].rng.getstate() == reflections[1].rng.getstate()
+
+
 def test_rewrite_controller_failure_drops_only_the_job() -> None:
     """Skip the rewrite call when the Controller gives no usable direction."""
     lm = RewriteLM("no distribution here", "unused")

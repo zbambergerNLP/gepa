@@ -401,7 +401,8 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             name: Component to edit.
 
         Returns:
-            The component template, the Controller view (the section inventory)
+            The component template, the Controller view (the section inventory,
+            or the raw text of a verbatim component in a named-section rewrite)
             and the clipped structured training evidence.
         """
         template = self.templates[self._component_kind(name)]
@@ -409,6 +410,8 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             _summarize_traces(reflective_dataset[name]),
             self.text_limits.controller_feedback_chars,
         )
+        if self.scope == NAMED_SECTIONS_SCOPE and template.is_verbatim:
+            return template, candidate[name], traces
         sections = template.parse(candidate[name])
         inventory = "Section inventory. [EMPTY SECTION] is metadata, not document text.\n\n" + "\n\n".join(
             f"## {section}\n{body if body else '[EMPTY SECTION]'}" for section, body in sections.items()
@@ -464,7 +467,11 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
         direction = history["sampled_reasonings"][0] or None
         sampling = _controller_sampling_record(history)
         if self.scope == NAMED_SECTIONS_SCOPE:
-            chosen, unknown, section_fallback = resolve_sections(template, entry.section, self.rng)
+            if template.is_verbatim:
+                # A verbatim component has one section, so no name or RNG draw selects it.
+                chosen, unknown, section_fallback = list(template.sections), [], False
+            else:
+                chosen, unknown, section_fallback = resolve_sections(template, entry.section, self.rng)
             section = MULTI_SECTION_JOINER.join(chosen)
             sampling.update(
                 {"chosen_sections": chosen, "unknown_sections": unknown, "section_fallback": section_fallback}
@@ -543,7 +550,8 @@ def _splice_sections(
     """Copy the named sections of a rewrite into the parent text.
 
     A named section that the rewrite leaves empty, omits, or changes only in
-    surrounding whitespace keeps the parent's body. Every section that is not
+    surrounding whitespace keeps the parent's body. A verbatim component takes
+    an empty rewrite. Every section that is not
     named keeps the parent's body.
 
     Args:
@@ -564,7 +572,8 @@ def _splice_sections(
     bodies = dict(parent_bodies)
     for section in sections:
         new_body = new_bodies[section]
-        if new_body.strip() and new_body.strip() != parent_bodies[section].strip():
+        # A verbatim component accepts an empty rewrite, as main does.
+        if (new_body.strip() or template.is_verbatim) and new_body.strip() != parent_bodies[section].strip():
             bodies[section] = new_body
     if all(bodies[section] == parent_bodies[section] for section in sections):
         if template.is_verbatim:

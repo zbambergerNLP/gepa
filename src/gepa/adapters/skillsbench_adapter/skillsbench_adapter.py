@@ -246,10 +246,12 @@ class SkillsBenchConfig:
         missing_result_retries: How many more ``bench eval run`` calls a task gets when BenchFlow
             writes no result for it, for example when Docker does not answer, or when its sandbox
             failed before the agent started (an unscored result with no tool calls, model tokens,
-            model reply, verifier result or agent setup, for example a failed image build). A task
+            model reply, verifier result or agent timing, for example a failed image build). A task
             also runs again when BenchFlow marked every attempt "retried" and so kept none. A task
             that still has no result scores 0.0, and its output and trajectory carry BenchFlow's
-            error as the error. An attempt that BenchFlow retried scores 0.0, even with a reward.
+            error as the error. An attempt that BenchFlow retried scores 0.0, even with a reward. When an
+            earlier attempt that BenchFlow retried reached the agent, the task does not run again: it
+            scores 0.0, and reflection gets that attempt's trace.
     """
 
     agent: str
@@ -467,8 +469,8 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
     def _find_rollout(job_dir: Path, task_id: str, completed: subprocess.CompletedProcess) -> Path | str:
         """Return BenchFlow's final attempt, else the newest one, that reached the agent; or an error message."""
         matches = sorted(p.parent for p in job_dir.glob(f"{task_id}__*/result.json"))
+        detail = clip_text((completed.stderr or "") + (completed.stdout or ""), 2_000, head_and_tail=True)
         if not matches:
-            detail = clip_text((completed.stderr or "") + (completed.stdout or ""), 2_000, head_and_tail=True)
             return (
                 f"BenchFlow wrote no result for task {task_id!r} in {job_dir} "
                 f"(exit code {completed.returncode}): {detail}"
@@ -486,7 +488,7 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
             # BenchFlow retried every attempt but kept none, so it stopped before the task finished.
             return (
                 f"BenchFlow stopped before it kept an attempt of task {task_id!r} in {job_dir} "
-                f"(exit code {completed.returncode})"
+                f"(exit code {completed.returncode}): {detail}"
             )
         for rollout_dir, result in zip(newest_first, results, strict=True):
             if not _sandbox_failed_before_agent(result):
@@ -630,12 +632,19 @@ def _benchflow_retried(rollout_dir: Path, task_id: str) -> bool:
 
 
 def _sandbox_failed_before_agent(result: Mapping[str, Any]) -> bool:
-    """Return True for an unscored trial with no tool call, tokens, model reply, verifier result or agent setup."""
+    """Return True for an unscored trial with no tool call, tokens, model reply, verifier result or agent timing."""
     if result.get("rewards") is not None or result.get("n_tool_calls"):
         return False
-    # The verifier runs only after the agent phase, and BenchFlow times agent_setup only once the sandbox
-    # started. Scripted agents (oracle, nop) leave no tool calls or tokens, so these show that they ran.
-    if result.get("verifier_error") or result.get("verifier_status") or "agent_setup" in (result.get("timing") or {}):
+    # The verifier runs only after the agent phase. BenchFlow times agent_setup once an ACP agent connects,
+    # and agent_execution once a scripted agent (oracle, nop) ran. Scripted agents leave no tool calls or
+    # tokens, so these fields are the only sign that they ran.
+    timing = result.get("timing") or {}
+    if (
+        result.get("verifier_error")
+        or result.get("verifier_status")
+        or "agent_setup" in timing
+        or "agent_execution" in timing
+    ):
         return False
     agent_result = result.get("agent_result") or {}
     if any(result.get(field) or agent_result.get(field) for field in _AGENT_WORK_FIELDS):

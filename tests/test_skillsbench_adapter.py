@@ -373,6 +373,7 @@ def test_sandbox_failure_that_repeats_scores_zero_with_its_error(tmp_path, skill
         {"reward": None, "n_tool_calls": 0, "verifier_error": "VerifierTimeoutError: verifier timed out"},
         {"reward": None, "n_tool_calls": 0, "verifier_status": "error"},
         {"reward": None, "n_tool_calls": 0, "timing": {"agent_setup": 3.0}},
+        {"reward": None, "n_tool_calls": 0, "timing": {"agent_execution": 1.0}},
         # A scored trial is final, even with no tool calls.
         {"reward": 0.0, "n_tool_calls": 0},
     ],
@@ -425,6 +426,22 @@ def test_rewarded_attempt_that_benchflow_retried_scores_zero(tmp_path, skillsben
     assert result.outputs[0]["reward"] is None
     assert result.outputs[0]["rollout_dir"].endswith("a__retried")
     assert result.outputs[0]["error"].startswith("agent went idle\nBenchFlow retried this attempt")
+
+
+def test_job_that_always_stops_after_a_retried_attempt_keeps_benchflow_output(tmp_path, skillsbench):
+    adapter, _ = _adapter(tmp_path, skillsbench, {})
+
+    def always_killed(command):
+        job_dir = adapter.config.jobs_dir / _value_after(command, "--job-name")[0]
+        _write_rollout(job_dir, "a", reward=1.0, error=None, suffix="retried")
+        (job_dir / "a__retried" / "attempt-decision.json").write_text(json.dumps({"decision": "retried"}))
+        return subprocess.CompletedProcess(command, 137, stdout="", stderr="bench: killed by host OOM")
+
+    adapter._runner = always_killed
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    assert result.scores == [0.0]
+    assert "stopped before it kept an attempt" in result.outputs[0]["error"]
+    assert "killed by host OOM" in result.outputs[0]["error"]
 
 
 def test_job_that_stopped_after_a_retried_attempt_is_run_again(tmp_path, skillsbench):

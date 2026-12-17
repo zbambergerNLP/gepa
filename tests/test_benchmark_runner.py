@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import importlib
 import json
+import threading
 from dataclasses import replace
 
 import httpx2
@@ -158,6 +159,25 @@ def test_shared_baseline_is_evaluated_once_across_run_directories(tmp_path):
     assert first == second
     assert len(benchmark.adapter.calls) == 1
 
+
+
+def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_path):
+    benchmark = definition(tmp_path)
+    identity = {"model": "same", "data": "same"}
+    runner._starting_baseline(benchmark, tmp_path / "budget1", identity, 0)
+    key = runner.digest({"identity": identity, "candidate": benchmark.seed_candidate, "seed": 0})
+    results = []
+    with (tmp_path / "benchmark-baselines" / benchmark.name / f".{key}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        waiter = threading.Thread(
+            target=lambda: results.append(runner._starting_baseline(benchmark, tmp_path / "budget2", identity, 0))
+        )
+        waiter.start()
+        waiter.join(0.3)
+        assert waiter.is_alive()
+    waiter.join(5)
+    assert not waiter.is_alive() and len(results) == 1
+    assert len(benchmark.adapter.calls) == 1
 
 @pytest.mark.parametrize(
     "module_selector, kinds",

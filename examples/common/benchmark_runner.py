@@ -515,10 +515,8 @@ def _starting_baseline(
     directory = root.parent / "benchmark-baselines" / definition.name / key
     directory.parent.mkdir(parents=True, exist_ok=True)
     with (directory.parent / f".{key}.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("Another process is evaluating this shared starting baseline.") from exc
+        # Wait for a matched run that evaluates the same baseline, then reuse its saved repetitions.
+        fcntl.flock(lock, fcntl.LOCK_EX)
         return evaluate_candidate(
             definition,
             definition.seed_candidate,

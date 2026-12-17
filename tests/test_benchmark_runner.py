@@ -163,10 +163,11 @@ def test_shared_baseline_is_evaluated_once_across_run_directories(tmp_path):
 def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_path, capsys):
     benchmark = definition(tmp_path)
     identity = {"model": "same", "data": "same"}
-    runner._starting_baseline(benchmark, tmp_path / "budget1", identity, 0)
     key = runner.digest({"identity": identity, "candidate": benchmark.seed_candidate, "seed": 0})
+    directory = tmp_path / "benchmark-baselines" / benchmark.name / key
+    directory.parent.mkdir(parents=True)
     results = []
-    with (tmp_path / "benchmark-baselines" / benchmark.name / f".{key}.lock").open("a") as lock:
+    with (directory.parent / f".{key}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         waiter = threading.Thread(
             target=lambda: results.append(runner._starting_baseline(benchmark, tmp_path / "budget2", identity, 0)),
@@ -175,10 +176,21 @@ def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_pat
         waiter.start()
         waiter.join(0.3)
         assert waiter.is_alive()
+        # The holder writes the evidence while the waiter is blocked.
+        expected = runner.evaluate_candidate(
+            benchmark,
+            benchmark.seed_candidate,
+            benchmark.testset,
+            directory,
+            identity,
+            split="test",
+            repetitions=benchmark.test_repetitions,
+            seed=0,
+        )
     waiter.join(5)
-    assert not waiter.is_alive() and len(results) == 1
+    assert not waiter.is_alive() and results == [expected]
     assert len(benchmark.adapter.calls) == 1
-    assert "Waiting for another run to finish the shared starting baseline" in capsys.readouterr().out
+    assert "for another run to finish the shared starting baseline" in capsys.readouterr().err
 
 
 def test_shared_baseline_evaluates_only_the_repetitions_a_failed_run_did_not_save(tmp_path):

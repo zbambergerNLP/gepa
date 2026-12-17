@@ -1,4 +1,5 @@
 import importlib
+import json
 import os
 import random
 from dataclasses import replace
@@ -474,6 +475,29 @@ def test_deepinfra_agent_refuses_a_dotenv_redirect(harness, tmp_path):
 
 class _StopOptimizeError(Exception):
     pass
+
+
+def test_level_one_react_v2_control_gets_its_own_run_directory(harness, monkeypatch):
+    """Run the matched level-1 control through the SkillsBench entry point beside default react_v2."""
+    build, _ = harness
+    seen = []
+
+    def capture(**kwargs):
+        seen.append(kwargs)
+        raise _StopOptimizeError
+
+    monkeypatch.setattr(benchmark_runner, "optimize", capture)
+    base = [*build.argv, "--mode", "optimize", "--condition", "react_v2", "--max-metric-calls", "10"]
+    for extra in ([], ["--reflection-level", "1"]):
+        with pytest.raises(_StopOptimizeError):
+            skillsbench.main([*base, *extra])
+    root = Path(build.argv[1])
+    default = json.loads((root / "react_v2" / "benchmark-run-contract.json").read_text())
+    level_one = json.loads((root / "react_v2-level1" / "benchmark-run-contract.json").read_text())
+    assert "run_label" not in default and default["optimizer"]["reflection_level"] == 2
+    assert level_one["run_label"] == "react_v2-level1"
+    assert level_one["optimizer"]["reflection_level"] == 1
+    assert [Path(kwargs["run_dir"]).name for kwargs in seen] == ["react_v2", "react_v2-level1"]
 
 
 @pytest.mark.parametrize("condition", ["vanilla", "counterfactual", "react_v2", "react_v2_random", "react_v2_free_vs"])

@@ -5,6 +5,7 @@ import json
 import random
 import re
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from examples.common import benchmark_runner
 from examples.common.benchmark_variants import (
     CONDITIONS,
+    DIRECTED_CONDITIONS,
     FOREST_CONDITIONS,
     OPT_IN_CONDITIONS,
     add_variant_arguments,
@@ -19,10 +21,15 @@ from examples.common.benchmark_variants import (
     variant_settings,
 )
 from gepa.proposer.reflective_mutation.free_direction import (
+    DIRECTION_FEEDBACK_GUIDANCE,
     FREE_DIRECTION_MENU_SOURCE,
+    FREE_DIRECTION_PROMPT,
     FreeDirectionReflectionLM,
+    prompt_sha256,
+    resolve_section,
 )
 from gepa.strategies.edit_tools import EditTool
+from gepa.strategies.text_limits import clip_text
 from tests.test_three_role import PROMPT, SYS_REFLECTIVE_DATASET, tool_call
 
 EDIT_REPLIES = [tool_call(EditTool.REPLACE_TEXT, target="be nice", text="be kind"), "<finish>Done.</finish>"]
@@ -110,28 +117,113 @@ def test_tail_direction_reaches_the_editor_and_the_records() -> None:
     assert "be kind" in proposal.new_texts["sys"]
 
 
-def test_unknown_section_falls_back_to_the_first_section() -> None:
-    """Edit the template's first section when the Controller names no known section."""
+@pytest.mark.parametrize("seed", range(6))
+def test_unknown_section_draws_a_uniform_section(seed: int) -> None:
+    """Draw the edited section with the strategy RNG when the Controller names no known section."""
     reply = directions(("d1", "Nowhere", "Name the role precisely.", 1.0))
     lm = ScriptedLM(reply, ["<finish>No edit.</finish>"])
-    proposal, _ = build(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    strategy = build(lm)
+    strategy.rng = random.Random(seed)
+    proposal, _ = strategy.reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
     record = proposal.metadata["three_role_actions"][0]
-    assert record["action_choice"] == "d1@Role"
-    assert record["controller_sampling"]["section_fallback"] is True
+    sampling = record["controller_sampling"]
+    assert sampling["section_fallback"] is True
+    assert record["action_choice"] == f"d1@{sampling['chosen_section']}"
     assert record["controller_direction"] == "Name the role precisely."
 
 
-def test_malformed_controller_output_edits_without_a_direction() -> None:
-    """Use the uniform slot fallback and leave the editor without a direction."""
-    lm = ScriptedLM("no distribution here", EDIT_REPLIES)
+def test_unknown_sections_reach_every_template_section() -> None:
+    """Spread fallback draws over all sections instead of always the first one."""
+    template = build(ScriptedLM("", [])).templates["system_prompt"]
+    rng = random.Random(0)
+    drawn = {resolve_section(template, "Nowhere", rng) for _ in range(60)}
+    assert {section for section, _ in drawn} == set(template.sections)
+    assert {fallback for _, fallback in drawn} == {True}
+
+
+@pytest.mark.parametrize("requested", ["rules", " ## Rules ", "#RULES", "Rules"])
+def test_section_names_match_after_normalization(requested: str) -> None:
+    """Match a section despite a leading '#', whitespace and case."""
+    template = build(ScriptedLM("", [])).templates["system_prompt"]
+    assert resolve_section(template, requested, random.Random(0)) == ("Rules", False)
+
+
+def test_duplicate_slot_ids_keep_only_the_first_entry() -> None:
+    """Take the drawn direction, section and probability from one entry and count the dropped copies."""
+    reply = directions(
+        ("d1", "Role", "Rename the role.", 0.5),
+        ("d2", "Role", "Shorten the role.", 0.45),
+        ("d3", "Rules", "Make the politeness rule warmer.", 0.05),
+        ("D3", "Role", "A later copy that must be ignored.", 0.9),
+        ("d3", "Role", "Another ignored copy.", 0.0),
+    )
+    lm = ScriptedLM(reply, EDIT_REPLIES)
     proposal, _ = build(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
     record = proposal.metadata["three_role_actions"][0]
     sampling = record["controller_sampling"]
-    assert sampling["fallback"] is True
+    assert sampling["n_duplicate_entries"] == 2
+    assert [item["id"] for item in sampling["menu"]] == ["d1", "d2", "d3"]
+    assert sampling["chosen_option"]["id"] == "d3"
+    assert sampling["chosen_option"]["section"] == "Rules"
+    assert sampling["chosen_option"]["probability"] == pytest.approx(0.05)
+    assert sampling["chosen_section"] == "Rules"
+    assert record["controller_direction"] == "Make the politeness rule warmer."
+    assert sampling["direction_missing"] is False
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "no distribution here",
+        directions(("x1", "Role", "Invented id.", 0.5), ("x2", "Rules", "Another invented id.", 0.5)),
+    ],
+)
+def test_unusable_controller_output_drops_only_the_job(reply: str) -> None:
+    """Drop the edit job and record why, instead of editing without a direction."""
+    lm = ScriptedLM(reply, EDIT_REPLIES)
+    proposal, _ = build(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    assert proposal.new_texts == {}
+    assert not lm.react_calls
+    [failure] = proposal.metadata["controller_failures"]
+    assert failure["component"] == "sys"
+    assert "no usable direction" in failure["error"]
+
+
+def test_empty_reasoning_is_flagged_as_a_missing_direction() -> None:
+    """Record ``direction_missing`` when the drawn entry has no reasoning text."""
+    reply = directions(("d1", "Role", "", 1.0))
+    lm = ScriptedLM(reply, ["<finish>No edit.</finish>"])
+    proposal, _ = build(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    record = proposal.metadata["three_role_actions"][0]
     assert record["controller_direction"] is None
-    assert sampling["section_fallback"] is True
-    assert {item["section"] for item in sampling["menu"]} == {None}
-    assert lm.react_calls
+    assert record["controller_sampling"]["direction_missing"] is True
+
+
+def test_records_bound_raw_outputs_and_directions() -> None:
+    """Clip stored raw outputs and menu directions with the history text bound."""
+    long_direction = "Rewrite the role. " * 40
+    reply = directions(("d1", "Role", long_direction, 1.0))
+    lm = ScriptedLM(reply, ["<finish>No edit.</finish>"])
+    strategy = build(lm)
+    strategy.text_limits = replace(strategy.text_limits, history_text_chars=50)
+    proposal, _ = strategy.reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    record = proposal.metadata["three_role_actions"][0]
+    sampling = record["controller_sampling"]
+    assert sampling["raw_outputs"] == [clip_text(reply, 50)]
+    assert sampling["menu"][0]["direction"] == clip_text(long_direction.strip(), 50)
+    # The editor still gets the full direction.
+    assert record["controller_direction"] == long_direction.strip()
+
+
+def test_run_contract_names_the_policy_and_prompt_hash() -> None:
+    """Block a resume when the direction prompt or policy changes."""
+    contract = build(ScriptedLM("", [])).run_contract({"sys": PROMPT})
+    controller = contract["controller"]
+    assert controller["factorization"] == "free_direction_region"
+    assert controller["version"] == 1
+    assert controller["menu_source"] == FREE_DIRECTION_MENU_SOURCE
+    assert controller["prompt_sha256"] == prompt_sha256(FREE_DIRECTION_PROMPT, DIRECTION_FEEDBACK_GUIDANCE)
+    assert controller["k"] == 3 and controller["tau"] == 0.2
 
 
 @pytest.mark.parametrize(
@@ -161,6 +253,14 @@ def test_condition_is_an_opt_in_level_one_forest_arm() -> None:
     assert settings["editor_mode"] == "react"
     assert settings["proposal_policy"] == "independent"
     assert benchmark_runner.DIRECTED_STRATEGIES["react_v2_free_vs"] is FreeDirectionReflectionLM
-    for flags in (["--controller-selection", "jev"], ["--editor-mode", "single_call"]):
+    assert set(benchmark_runner.DIRECTED_STRATEGIES) == set(DIRECTED_CONDITIONS)
+    explicit_one = parser.parse_args(["--condition", "react_v2_free_vs", "--reflection-level", "1"])
+    assert variant_settings(explicit_one, "react_v2_free_vs")["reflection_level"] == 1
+    for flags in (
+        ["--controller-selection", "jev"],
+        ["--editor-mode", "single_call"],
+        ["--reflection-level", "2"],
+        ["--reflection-level", "0"],
+    ):
         with pytest.raises(ValueError, match="react_v2_free_vs"):
             variant_settings(parser.parse_args(["--condition", "react_v2_free_vs", *flags]), "react_v2_free_vs")

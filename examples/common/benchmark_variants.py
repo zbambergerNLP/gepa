@@ -27,7 +27,13 @@ def add_variant_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--condition", choices=(*CONDITIONS, *OPT_IN_CONDITIONS, "forest", "both", "all"), default="both"
     )
-    parser.add_argument("--reflection-level", type=int, choices=(0, 1, 2), default=DEFAULT_REFLECTION_LEVEL)
+    parser.add_argument(
+        "--reflection-level",
+        type=int,
+        choices=(0, 1, 2),
+        default=None,
+        help=f"Default: {DEFAULT_REFLECTION_LEVEL}; the directed arms run only at level 1",
+    )
     parser.add_argument("--controller-selection", choices=("verbalized", "uniform_random", "jev"), default="verbalized")
     parser.add_argument("--module-selector", choices=("round_robin", "all", "controller"), default="round_robin")
     parser.add_argument("--edit-tool-set", choices=("broad", "minimal"), default="broad")
@@ -67,11 +73,31 @@ def selected_conditions(args: argparse.Namespace) -> tuple[str, ...]:
     return ("react_v2" if args.condition == "forest" else args.condition,)
 
 
+def run_label(args: argparse.Namespace, condition: str) -> str:
+    """Name the run directory, so a non-default react_v2 level never shares the default arm's directory.
+
+    Args:
+        args: Parsed command-line arguments.
+        condition: Selected condition.
+
+    Returns:
+        ``condition``, or ``"react_v2-level<n>"`` for react_v2 at a non-default level.
+    """
+    if condition == "react_v2" and args.reflection_level not in (None, DEFAULT_REFLECTION_LEVEL):
+        return f"react_v2-level{args.reflection_level}"
+    return condition
+
+
 def variant_settings(args: argparse.Namespace, condition: str) -> dict[str, Any]:
     """Return effective settings and reject unsupported combinations before model work."""
     forest = condition in FOREST_CONDITIONS
     directed = condition in DIRECTED_CONDITIONS
-    level = 1 if directed else args.reflection_level if forest else 0
+    requested_level = DEFAULT_REFLECTION_LEVEL if args.reflection_level is None else args.reflection_level
+    level = 1 if directed else requested_level if forest else 0
+    if directed and args.reflection_level not in (None, 1):
+        raise ValueError(
+            f"{condition} runs only at reflection level 1; drop --reflection-level {args.reflection_level}"
+        )
     if directed and (args.controller_selection != "verbalized" or args.editor_mode == "single_call"):
         raise ValueError(f"{condition} uses the verbalized Controller and the ReAct editor at level 1")
     controller = "uniform_random" if condition == "react_v2_random" else args.controller_selection

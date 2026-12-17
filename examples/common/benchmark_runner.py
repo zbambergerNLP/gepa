@@ -28,10 +28,12 @@ from examples.common.benchmark_settings import (
 )
 from examples.common.benchmark_types import BenchmarkBuilder, BenchmarkDefinition, BenchmarkModels
 from examples.common.benchmark_variants import (
+    DIRECTED_CONDITIONS,
     FOREST_CONDITIONS,
     add_variant_arguments,
     optimizer_budget,
     proposal_strategies,
+    run_label,
     selected_conditions,
     variant_settings,
 )
@@ -545,11 +547,12 @@ def _run_condition(
     """Hold one exclusive writer lock for each resumable optimization directory."""
     root = args.run_dir / "optimizer-pilot" if args.mode == "optimizer-pilot" else args.run_dir
     root.mkdir(parents=True, exist_ok=True)
-    with (root / f".{condition}.lock").open("a") as lock:
+    label = run_label(args, condition)
+    with (root / f".{label}.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError(f"Another process is running {condition} in {args.run_dir}.") from exc
+            raise RuntimeError(f"Another process is running {label} in {args.run_dir}.") from exc
         return _run_condition_locked(definition, models, args, identity, condition)
 
 
@@ -562,7 +565,8 @@ def _run_condition_locked(
 ) -> dict[str, Any]:
     """Freeze the selected winner, withholding all held-out work from optimizer pilots."""
     pilot = args.mode == "optimizer-pilot"
-    directory = args.run_dir / "optimizer-pilot" / condition if pilot else args.run_dir / condition
+    label = run_label(args, condition)
+    directory = args.run_dir / "optimizer-pilot" / label if pilot else args.run_dir / label
     component_kinds = definition.component_kinds or dict.fromkeys(definition.seed_candidate, "system_prompt")
     template_family = cast(TemplateFamily, resolve_template_family(args.template_family, models.solver_model))
     settings = variant_settings(args, condition)
@@ -579,6 +583,8 @@ def _run_condition_locked(
         "schema_version": 2,
         "identity": identity,
         "condition": condition,
+        # Only a non-default react_v2 level gets a label, so other contracts keep their digest.
+        **({"run_label": label} if label != condition else {}),
         "mode": args.mode,
         "selection_split": "train" if pilot else "val",
         "optimization_data": {
@@ -664,7 +670,9 @@ def _run_condition_locked(
                 templates=definition.templates,
                 rng=random.Random(args.seed),
                 manifestor_temperature=proposer_kwargs.get("temperature"),
-                strategy_cls=DIRECTED_STRATEGIES.get(condition, ThreeRoleReflectionLM),
+                strategy_cls=(
+                    DIRECTED_STRATEGIES[condition] if condition in DIRECTED_CONDITIONS else ThreeRoleReflectionLM
+                ),
             )
         if condition == "counterfactual":
             # The front door binds the run RNG, as for the stateless action arm.
@@ -736,7 +744,7 @@ def _run_condition_locked(
             wandb_init_kwargs={
                 "project": args.wandb_project,
                 "entity": args.wandb_entity,
-                "name": f"{definition.name}-{condition}",
+                "name": f"{definition.name}-{label}",
                 "mode": "offline",
                 "config": contract,
             },

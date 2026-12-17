@@ -399,7 +399,16 @@ def test_startup_failure_after_an_attempt_where_the_agent_worked_is_not_retried(
     # BenchFlow's own retry already gave the agent its attempt, so the adapter does not run the task again.
     assert len(calls) == 1
     assert result.scores == [0.0]
-    assert result.outputs[0]["rollout_dir"].endswith("a__late")
+    # The later start failure does not hide the attempt where the agent worked.
+    assert result.outputs[0]["rollout_dir"].endswith("a__worked")
+    assert "ran out of memory" in result.outputs[0]["error"]
+
+
+def test_long_startup_error_is_clipped(tmp_path, skillsbench):
+    log = "build step\n" * 20_000
+    adapter, _ = _adapter(tmp_path, skillsbench, {"a": {"reward": None, "error": log, "n_tool_calls": 0}})
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    assert len(result.outputs[0]["error"]) < 3_000
 
 
 def test_startup_failure_without_an_error_says_so(tmp_path, skillsbench):

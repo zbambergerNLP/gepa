@@ -465,18 +465,19 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 f"BenchFlow wrote no result for task {task_id!r} in {job_dir} "
                 f"(exit code {completed.returncode}): {detail}"
             )
-        # Retries write more rollout folders; the newest one holds the final attempt.
-        newest = max(matches, key=lambda p: (p / "result.json").stat().st_mtime)
-        results = [json.loads((p / "result.json").read_text()) for p in matches]
-        if all(_sandbox_failed_before_agent(result) for result in results):
-            # No attempt reached the agent, so another attempt gives it no second chance at the task.
-            result = json.loads((newest / "result.json").read_text())
-            return (
-                f"BenchFlow could not start task {task_id!r} in {job_dir} "
-                f"({result.get('error_category') or 'no category'}): "
-                f"{_result_error(result) or 'no error recorded'}"
-            )
-        return newest
+        # Retries write more rollout folders. Use the newest one that reached the agent, because a later
+        # start failure would hide what the agent did (for example an out-of-memory kill).
+        newest_first = sorted(matches, key=lambda p: (p / "result.json").stat().st_mtime, reverse=True)
+        results = [json.loads((p / "result.json").read_text()) for p in newest_first]
+        for rollout_dir, result in zip(newest_first, results, strict=True):
+            if not _sandbox_failed_before_agent(result):
+                return rollout_dir
+        # No attempt reached the agent, so another attempt gives it no second chance at the task.
+        error = clip_text(_result_error(results[0]) or "no error recorded", 2_000, head_and_tail=True)
+        return (
+            f"BenchFlow could not start task {task_id!r} in {job_dir} "
+            f"({results[0].get('error_category') or 'no category'}): {error}"
+        )
 
     def _missing_trajectory(
         self, task_id: str, error: str, skills: Sequence[Skill], unknown: list[str]

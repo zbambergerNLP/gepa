@@ -11,6 +11,10 @@ ReAct editor receives that slot's direction as its instruction.
 The matched control is ``react_v2 --reflection-level 1``: a region-only menu,
 tail verbalized sampling with ``k=5``, no Manifestor and the ReAct editor. It is
 not the default level-2 ``react_v2`` arm. Only the Controller menu differs.
+
+:class:`FreeDirectionRewriteReflectionLM` is the ablation with no action space.
+Its Controller writes directions with no section, the same tail draw picks one,
+and one vanilla GEPA instruction-proposal call rewrites the whole component.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from gepa.proposer.reflective_mutation.reflection_lm import ReflectionProposal
 from gepa.proposer.reflective_mutation.three_role import (
     ThreeRoleReflectionLM,
     _bounded_history_text,
@@ -36,9 +41,10 @@ from gepa.strategies.action_space import (
 )
 from gepa.strategies.document_template import DocumentTemplate, EditTarget
 from gepa.strategies.forest_constants import VERBALIZED_SELECTION
+from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.intervention import ControllerChoice
 from gepa.strategies.reflection_context import CONTROLLER_AUTHORITY_GUIDANCE, GENERALIZATION_GUIDANCE
-from gepa.strategies.text_limits import clip_text
+from gepa.strategies.text_limits import TextLimitError, clip_text
 
 FREE_DIRECTION_MENU_SOURCE = "free_form_directions"
 # Bump when the free-direction Controller policy changes, so a resume is refused.
@@ -82,6 +88,37 @@ Return:
 ...repeat for {k} candidates...
 </response>
 """
+
+_SECTION_RULE = "In <section>, name the one document section the edit should change. "
+_SECTION_TAG = "<section>section name</section>\n"
+# The no-action-space prompt: the same text with no section rule and no section tag.
+FREE_DIRECTION_REWRITE_PROMPT = FREE_DIRECTION_PROMPT.replace(
+    _SECTION_RULE, "The editor rewrites the whole document to realize the drawn direction. "
+).replace(_SECTION_TAG, "")
+
+# Appended to vanilla GEPA's instruction-proposal prompt for the whole-document rewrite.
+REWRITE_DIRECTION_SUFFIX = """
+
+## Direction for this edit
+{direction}
+
+Write the new text so that it applies this direction. Keep the parts of the current text that still work. \
+Use the output format that the task above asks for."""
+
+DOCUMENT_SCOPE = "document"
+SECTION_SCOPE = "section"
+# Region label of a whole-document rewrite. It is not a template section.
+WHOLE_DOCUMENT_REGION = "whole_document"
+
+REWRITE_EXECUTION_CONTRACT = {
+    "version": 1,
+    "completion": "single_call_full_text",
+    "scope": "whole_document",
+    "prompt": "instruction_proposal_plus_direction",
+    "unchanged_finish": "discard_proposal",
+    "max_iterations": 1,
+    "max_tool_calls": 0,
+}
 
 DIRECTION_FEEDBACK_GUIDANCE = (
     GENERALIZATION_GUIDANCE
@@ -233,6 +270,12 @@ class FreeDirectionSelector(SectionedSelector[DirectionSlot]):
     prompt_template = FREE_DIRECTION_PROMPT
 
 
+class FreeDirectionRewriteSelector(SectionedSelector[DirectionSlot]):
+    """Tail selector over free-form direction slots whose prompt names no section."""
+
+    prompt_template = FREE_DIRECTION_REWRITE_PROMPT
+
+
 def direction_slots(k: int) -> list[DirectionSlot]:
     """Build ``k`` empty direction slots.
 
@@ -281,6 +324,11 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
 
     menu_source = FREE_DIRECTION_MENU_SOURCE
     controller_factorization = "free_direction_region"
+    # SECTION_SCOPE: each direction names a section, and the ReAct editor edits that section.
+    # DOCUMENT_SCOPE: directions name no section, and the edit rewrites the whole component.
+    scope = SECTION_SCOPE
+    selector_cls: type[SectionedSelector[DirectionSlot]] = FreeDirectionSelector
+    controller_prompt = FREE_DIRECTION_PROMPT
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         """Configure the inherited strategy and require a level-1 verbalized Controller.
@@ -306,17 +354,20 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             name: Component to edit.
 
         Returns:
-            The component template, the section inventory and the clipped
-            structured training evidence.
+            The component template, the Controller view (the section inventory,
+            or the raw document at document scope) and the clipped structured
+            training evidence.
         """
         template = self.templates[self._component_kind(name)]
-        sections = template.parse(candidate[name])
-        inventory = "Section inventory. [EMPTY SECTION] is metadata, not document text.\n\n" + "\n\n".join(
-            f"## {section}\n{body if body else '[EMPTY SECTION]'}" for section, body in sections.items()
-        )
         traces = clip_text(
             _summarize_traces(reflective_dataset[name]),
             self.text_limits.controller_feedback_chars,
+        )
+        if self.scope == DOCUMENT_SCOPE:
+            return template, candidate[name], traces
+        sections = template.parse(candidate[name])
+        inventory = "Section inventory. [EMPTY SECTION] is metadata, not document text.\n\n" + "\n\n".join(
+            f"## {section}\n{body if body else '[EMPTY SECTION]'}" for section, body in sections.items()
         )
         return template, inventory, traces
 
@@ -334,8 +385,9 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             components: The one component to edit.
 
         Returns:
-            Region choice, sampling record with the bounded direction menu, and
-            the sampled direction, or ``None`` when its entry has no reasoning
+            Region choice (the ``whole_document`` region at document scope),
+            sampling record with the bounded direction menu, and the sampled
+            direction, or ``None`` when its entry has no reasoning
             text (``direction_missing`` records this).
 
         Raises:
@@ -347,8 +399,8 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
         if self.controller_selects_component or len(components) != 1:
             raise ValueError("Free-form directions require one fixed component per edit.")
         name = components[0]
-        template, inventory, traces = self._controller_context(candidate, reflective_dataset, name)
-        selector = FreeDirectionSelector(
+        template, view, traces = self._controller_context(candidate, reflective_dataset, name)
+        selector = self.selector_cls(
             direction_slots(self.k),
             self.controller_lm,
             k=self.k,
@@ -356,9 +408,7 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             rng=self.rng,
             text_limits=self.text_limits,
         )
-        slot = selector.select(1, self.rng, candidate=inventory, feedback_summary=DIRECTION_FEEDBACK_GUIDANCE + traces)[
-            0
-        ]
+        slot = selector.select(1, self.rng, candidate=view, feedback_summary=DIRECTION_FEEDBACK_GUIDANCE + traces)[0]
         history = selector.history[-1]
         if history["fallback"]:
             raise MissingDirectionError(
@@ -367,16 +417,18 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
                 f"{selector.parse_counts['n_duplicate_entries']} duplicate entries); the edit job is dropped."
             )
         entry = next(item for item in selector.menu if item.id == slot.menu_id)
-        section, section_fallback = resolve_section(template, entry.section, self.rng)
         direction = history["sampled_reasonings"][0] or None
         sampling = _controller_sampling_record(history)
+        if self.scope == DOCUMENT_SCOPE:
+            section = WHOLE_DOCUMENT_REGION
+        else:
+            section, section_fallback = resolve_section(template, entry.section, self.rng)
+            sampling.update({"chosen_section": section, "section_fallback": section_fallback})
         sampling.update(
             {
                 "menu_source": self.menu_source,
                 "menu": [item.to_dict() for item in selector.menu],
                 "chosen_option": entry.to_dict(),
-                "chosen_section": section,
-                "section_fallback": section_fallback,
                 "direction_missing": direction is None,
                 **selector.parse_counts,
                 "raw_outputs": [
@@ -397,7 +449,7 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             "version": FREE_DIRECTION_POLICY_VERSION,
             "factorization": self.controller_factorization,
             "menu_source": self.menu_source,
-            "prompt_sha256": prompt_sha256(FREE_DIRECTION_PROMPT, DIRECTION_FEEDBACK_GUIDANCE),
+            "prompt_sha256": prompt_sha256(self.controller_prompt, DIRECTION_FEEDBACK_GUIDANCE),
         }
 
     def run_contract(self, candidate: Mapping[str, str]) -> dict[str, Any]:
@@ -412,4 +464,207 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
         """
         contract = super().run_contract(candidate)
         contract["controller"] = {**contract["controller"], **self.controller_policy()}
+        return contract
+
+
+def _append_to_prompt(prompt: Any, suffix: str) -> Any:
+    """Append text to a rendered prompt or to its last user message.
+
+    Args:
+        prompt: Rendered prompt string or chat-message list.
+        suffix: Text to append.
+
+    Returns:
+        The prompt with the suffix appended.
+    """
+    if isinstance(prompt, str):
+        return prompt + suffix
+    for message in reversed(prompt):
+        if message.get("role") == "user":
+            if isinstance(message["content"], str):
+                message["content"] += suffix
+            else:
+                message["content"].append({"type": "text", "text": suffix})
+            return prompt
+    return [*prompt, {"role": "user", "content": suffix}]
+
+
+class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
+    """Free-form directions with no action space and a whole-document rewrite.
+
+    The Controller writes ``k`` directions with no section, and the inherited
+    tail draw picks one. The edit is one vanilla GEPA instruction-proposal call
+    with the drawn direction appended; it returns the full new component text.
+    It uses the bound vanilla reflection template, so the benchmark renders the
+    same prompt as the ``vanilla`` arm. There is no section scope, no ReAct
+    editor and no branch history.
+    """
+
+    controller_factorization = "free_direction_rewrite"
+    scope = DOCUMENT_SCOPE
+    selector_cls = FreeDirectionRewriteSelector
+    controller_prompt = FREE_DIRECTION_REWRITE_PROMPT
+
+    def _reflect_operated(
+        self,
+        candidate: dict[str, str],
+        reflective_dataset: Mapping[str, Sequence[Mapping[str, Any]]],
+        components_to_update: list[str],
+        metadata: Mapping[str, Any] | None,
+        *,
+        selected: tuple[ControllerChoice, dict[str, Any], str | None] | None = None,
+        require_edit: bool = False,
+    ) -> tuple[ReflectionProposal, ThreeRoleReflectionLM]:
+        """Draw one direction and rewrite the whole component, per component.
+
+        Args:
+            candidate: Parent candidate.
+            reflective_dataset: Per-component run evidence.
+            components_to_update: Components selected for mutation.
+            metadata: Branch context. The rewrite is stateless and ignores it.
+            selected: Planner-selected action. Level 1 has no planner.
+            require_edit: Planner flag. Level 1 has no planner.
+
+        Returns:
+            Reflection proposal with the inherited record keys, and this strategy.
+
+        Raises:
+            NotImplementedError: A recovery planner passed ``selected`` or ``require_edit``.
+        """
+        if selected is not None or require_edit:
+            raise NotImplementedError("The whole-document rewrite has no recovery planner.")
+        proposal = ReflectionProposal(new_texts={}, prompts={}, raw_lm_outputs={}, metadata={})
+        records: list[dict[str, Any]] = []
+        controller_failures: list[dict[str, str]] = []
+        dropped: list[str] = []
+        limit = self.text_limits.history_text_chars
+        for name in components_to_update:
+            if not reflective_dataset.get(name):
+                if self.logger is not None:
+                    self.logger.log(f"Component {name!r} has no reflective evidence. Skipping.")
+                continue
+            try:
+                action, sampling, direction = self._select_action(candidate, reflective_dataset, [name])
+            except IncompleteActionDistributionError as exc:
+                error = _bounded_history_text(exc, limit) or "Controller action distribution failed."
+                controller_failures.append({"component": name, "error": error})
+                dropped.append(name)
+                if self.logger is not None:
+                    self.logger.log(f"Component {name!r} dropped after Controller failure: {error}")
+                continue
+            prompt = InstructionProposalSignature.prompt_renderer(
+                {
+                    "current_instruction_doc": candidate[name],
+                    "dataset_with_feedback": reflective_dataset[name],
+                    "prompt_template": self._component_template(name),
+                }
+            )
+            if direction is not None:
+                prompt = _append_to_prompt(prompt, REWRITE_DIRECTION_SUFFIX.format(direction=direction))
+            self.text_limits.check_prompt(prompt)
+            raw_output = self.base_lm(prompt)
+            new_text = InstructionProposalSignature.output_extractor(raw_output)["new_instruction"]
+            dropped_reason = None
+            if new_text.strip() == candidate[name].strip():
+                dropped_reason = "The rewrite returned the parent text unchanged."
+            elif self.max_chars is not None and len(new_text) > self.max_chars:
+                dropped_reason = (
+                    f"Rewritten component is {len(new_text)} characters, exceeding max_chars={self.max_chars}."
+                )
+            else:
+                try:
+                    self.text_limits.check_candidate({**candidate, **proposal.new_texts, name: new_text})
+                except TextLimitError as exc:
+                    dropped_reason = str(exc)
+            records.append(
+                {
+                    "backend": self.proposer_backend,
+                    "editor": "document_rewrite",
+                    "component": name,
+                    "edit_target": action.edit_target.label,
+                    "action_choice": action.menu_id,
+                    "action_operator": None,
+                    "action_target_section": None,
+                    "preferred_edit_tool": None,
+                    "semantic_action": None,
+                    "steering_message": "",
+                    "manifestor_delivery": "user_message",
+                    "feedback": None,
+                    "controller_sampling": sampling,
+                    "controller_direction": direction,
+                    "manifestor_error": None,
+                    "executed_edit": [],
+                    "dropped_reason": dropped_reason,
+                    "attempt_status": "dropped" if dropped_reason else "completed",
+                    "tracking_id": f"edit:{WHOLE_DOCUMENT_REGION}",
+                    "branch_history_length": 0,
+                    "react_iterations": 1,
+                    "react_tool_calls": 0,
+                    "react_steps": [],
+                    "react_steps_truncated": 0,
+                    "chat_messages": [{"role": "assistant", "content": _bounded_history_text(raw_output, limit) or ""}],
+                }
+            )
+            if dropped_reason:
+                if self.logger is not None:
+                    self.logger.log(f"Component {name!r} dropped: {dropped_reason}")
+                dropped.append(name)
+                continue
+            proposal.new_texts[name] = new_text
+            proposal.prompts[name] = prompt
+            proposal.raw_lm_outputs[name] = raw_output
+        if records:
+            primary = records[0]
+            proposal.metadata.update(
+                {
+                    "action": primary["tracking_id"],
+                    "reflection_level": self.level,
+                    "proposer_backend": self.proposer_backend,
+                    "edit_target": primary["edit_target"],
+                    "action_choice": primary["action_choice"],
+                    "controller_sampling": primary["controller_sampling"],
+                    "controller_direction": primary["controller_direction"],
+                    "three_role_actions": records,
+                    "attempt_records": records,
+                    "revision_records": [record for record in records if record["attempt_status"] == "completed"],
+                }
+            )
+        if controller_failures:
+            proposal.metadata["controller_failures"] = controller_failures
+        if dropped:
+            proposal.metadata["react_v2_dropped"] = dropped
+            proposal.metadata["length_capped_dropped"] = dropped
+        return proposal, self
+
+    def _component_template(self, name: str) -> str | None:
+        """Return the bound vanilla reflection template for one component.
+
+        Args:
+            name: Component name.
+
+        Returns:
+            The shared or per-component template, or ``None`` for GEPA's default.
+        """
+        if isinstance(self.reflection_prompt_template, dict):
+            return self.reflection_prompt_template.get(name)
+        return self.reflection_prompt_template
+
+    def run_contract(self, candidate: Mapping[str, str]) -> dict[str, Any]:
+        """Return the free-direction contract with the one-call rewrite editor.
+
+        Args:
+            candidate: Seed component mapping.
+
+        Returns:
+            Inherited contract whose execution block names the rewrite editor
+            and its prompt hash.
+        """
+        contract = super().run_contract(candidate)
+        contract["max_proposer_model_calls"] = 1
+        contract["react_execution"] = {
+            **REWRITE_EXECUTION_CONTRACT,
+            "prompt_sha256": prompt_sha256(
+                InstructionProposalSignature.default_prompt_template, REWRITE_DIRECTION_SUFFIX
+            ),
+        }
         return contract

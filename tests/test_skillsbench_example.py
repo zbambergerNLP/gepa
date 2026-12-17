@@ -500,7 +500,10 @@ def test_level_one_react_v2_control_gets_its_own_run_directory(harness, monkeypa
     assert [Path(kwargs["run_dir"]).name for kwargs in seen] == ["react_v2", "react_v2-level1"]
 
 
-@pytest.mark.parametrize("condition", ["vanilla", "counterfactual", "react_v2", "react_v2_random", "react_v2_free_vs"])
+@pytest.mark.parametrize(
+    "condition",
+    ["vanilla", "counterfactual", "react_v2", "react_v2_random", "react_v2_free_vs", "react_v2_free_vs_rewrite"],
+)
 def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch, condition):
     build, _ = harness
     seen = {}
@@ -513,7 +516,8 @@ def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch,
     with pytest.raises(_StopOptimizeError):
         skillsbench.main([*build.argv, "--mode", "optimize", "--condition", condition, "--max-metric-calls", "10"])
     contract = next((Path(build.argv[1]) / condition).glob("benchmark-run-contract.json")).read_text()
-    if condition in {"vanilla", "counterfactual"}:
+    if condition in {"vanilla", "counterfactual", "react_v2_free_vs_rewrite"}:
+        # The whole-document rewrite arm renders vanilla's prompt, so it gets the same template.
         template = seen["reflection_prompt_template"]
         assert set(template) == {"skills"}
         assert "<curr_param>" in template["skills"] and "<side_info>" in template["skills"]

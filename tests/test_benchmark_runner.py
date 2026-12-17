@@ -34,6 +34,7 @@ VARIANT_CASES = [
     ("react_v2", ["--reflection-level", "1", "--editor-mode", "single_call"]),
     ("react_v2_random", ["--reflection-level", "1"]),
     ("react_v2_free_vs", []),
+    ("react_v2_free_vs_rewrite", []),
     ("react_v2", ["--proposal-policy", "independent", "--editor-mode", "react"]),
     ("react_v2", ["--proposal-policy", "independent", "--editor-mode", "single_call"]),
     ("react_v2", ["--reflection-level", "1", "--edit-tool-set", "minimal"]),
@@ -397,6 +398,12 @@ def test_real_optimizer_pilots_cover_supported_variants_without_test_leakage(
         assert controller["menu_source"] == FREE_DIRECTION_MENU_SOURCE
         assert controller["factorization"] == "free_direction_region"
         assert len(controller["prompt_sha256"]) == 64
+    if condition == "react_v2_free_vs_rewrite":
+        # The section-free Controller ran, and its contract names the one-call rewrite editor.
+        assert any("Write free-form edit directions" in str(call) for model in models for call in model.calls)
+        reflection = json.loads((directory / REFLECTION_RUN_CONTRACT_FILENAME).read_text())
+        assert reflection["controller"]["factorization"] == "free_direction_rewrite"
+        assert reflection["react_execution"]["scope"] == "whole_document"
     winner = json.loads((directory / "pilot-winner.json").read_text())
     assert winner["selection_split"] == "train"
     assert "validation_score" not in winner
@@ -757,6 +764,7 @@ def test_level_one_react_v2_gets_its_own_run_directory_and_contract(tmp_path, mo
         ["--condition", "react_v2", "--reflection-level", "0", "--controller-selection", "uniform_random"],
         ["--condition", "react_v2_free_vs", "--reflection-level", "2"],
         ["--condition", "react_v2_free_vs", "--reflection-level", "0"],
+        ["--condition", "react_v2_free_vs_rewrite", "--reflection-level", "2"],
         ["--condition", "react_v2", "--edit-tool-set", "minimal"],
         ["--condition", "react_v2", "--editor-mode", "react"],
         ["--proposal-count", "2"],

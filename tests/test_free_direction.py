@@ -24,11 +24,16 @@ from gepa.proposer.reflective_mutation.free_direction import (
     DIRECTION_FEEDBACK_GUIDANCE,
     FREE_DIRECTION_MENU_SOURCE,
     FREE_DIRECTION_PROMPT,
+    FREE_DIRECTION_REWRITE_PROMPT,
+    REWRITE_DIRECTION_SUFFIX,
+    WHOLE_DOCUMENT_REGION,
     FreeDirectionReflectionLM,
+    FreeDirectionRewriteReflectionLM,
     prompt_sha256,
     resolve_section,
 )
 from gepa.strategies.edit_tools import EditTool
+from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.text_limits import clip_text
 from tests.test_three_role import PROMPT, SYS_REFLECTIVE_DATASET, tool_call
 
@@ -264,3 +269,151 @@ def test_condition_is_an_opt_in_level_one_forest_arm() -> None:
     ):
         with pytest.raises(ValueError, match="react_v2_free_vs"):
             variant_settings(parser.parse_args(["--condition", "react_v2_free_vs", *flags]), "react_v2_free_vs")
+
+
+REWRITTEN = PROMPT.replace("be nice", "be kind and brief")
+
+
+def rewrite_directions(*entries: tuple[str, str, float]) -> str:
+    """Render a section-free Controller response from ``(slot, direction, probability)`` entries."""
+    return (
+        "<response>"
+        + "".join(
+            f"<candidate><action>{slot}</action><reasoning>{direction}</reasoning>"
+            f"<probability>{probability}</probability></candidate>"
+            for slot, direction, probability in entries
+        )
+        + "</response>"
+    )
+
+
+class RewriteLM:
+    """Answer the section-free Controller, then the one rewrite call."""
+
+    def __init__(self, controller_reply: str, rewrite_reply: str):
+        self.replies = [controller_reply, rewrite_reply]
+        self.calls: list[str | list[dict[str, Any]]] = []
+
+    def __call__(self, prompt: str | list[dict[str, Any]]) -> str:
+        self.calls.append(deepcopy(prompt))
+        return self.replies.pop(0)
+
+
+def build_rewrite(lm: RewriteLM, **kwargs: Any) -> FreeDirectionRewriteReflectionLM:
+    """Build the whole-document rewrite arm with three slots and a one-fifth tail."""
+    return FreeDirectionRewriteReflectionLM(
+        lm,
+        level=1,
+        k=3,
+        tau=0.2,
+        rng=random.Random(0),
+        proposal_policy="independent",
+        base_lm_run_identity={"test_lm": "RewriteLM"},
+        **kwargs,
+    )
+
+
+REWRITE_TAIL = rewrite_directions(
+    ("d1", "Rename the role.", 0.5),
+    ("d2", "Shorten the role.", 0.4),
+    ("d3", "Make the politeness rule warmer.", 0.1),
+)
+
+
+def test_rewrite_controller_prompt_names_no_section() -> None:
+    """Ask for free-form directions with no section rule, tag or inventory."""
+    assert "<section>" not in FREE_DIRECTION_REWRITE_PROMPT
+    assert "<section>" in FREE_DIRECTION_PROMPT
+    lm = RewriteLM(REWRITE_TAIL, f"```\n{REWRITTEN}\n```")
+    build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    controller_prompt = lm.calls[0]
+    assert isinstance(controller_prompt, str)
+    assert "Write free-form edit directions" in controller_prompt
+    assert "<section>" not in controller_prompt
+    assert "Section inventory" not in controller_prompt
+    assert PROMPT in controller_prompt
+    assert re.findall(r"^- (\S+): ", controller_prompt, re.M) == ["d1", "d2", "d3"]
+
+
+def test_rewrite_draws_one_tail_direction() -> None:
+    """Draw the low-probability direction with the inherited tail draw and record it."""
+    lm = RewriteLM(REWRITE_TAIL, f"```\n{REWRITTEN}\n```")
+    proposal, _ = build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    record = proposal.metadata["three_role_actions"][0]
+    assert record["action_choice"] == f"d3@{WHOLE_DOCUMENT_REGION}"
+    assert record["controller_direction"] == "Make the politeness rule warmer."
+    sampling = record["controller_sampling"]
+    assert sampling["chosen_option"]["id"] == "d3"
+    assert "chosen_section" not in sampling and "section_fallback" not in sampling
+    assert record["editor"] == "document_rewrite"
+    assert record["attempt_status"] == "completed"
+
+
+def test_rewrite_editor_gets_the_whole_document_and_returns_full_text() -> None:
+    """Make one vanilla instruction-proposal call with the direction and keep its full text."""
+    lm = RewriteLM(REWRITE_TAIL, f"```\n{REWRITTEN}\n```")
+    proposal, _ = build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    assert len(lm.calls) == 2
+    rewrite_prompt = lm.calls[1]
+    expected = InstructionProposalSignature.prompt_renderer(
+        {"current_instruction_doc": PROMPT, "dataset_with_feedback": SYS_REFLECTIVE_DATASET["sys"]}
+    )
+    assert rewrite_prompt == expected + REWRITE_DIRECTION_SUFFIX.format(direction="Make the politeness rule warmer.")
+    assert proposal.new_texts == {"sys": REWRITTEN.strip()}
+    assert proposal.prompts["sys"] == rewrite_prompt
+    assert proposal.metadata["revision_records"][0]["component"] == "sys"
+
+
+def test_rewrite_uses_the_bound_vanilla_template() -> None:
+    """Render the same per-component template as the vanilla arm."""
+    template = "Doc:\n<curr_param>\nEvidence:\n<side_info>\nReturn the new doc in ``` blocks."
+    lm = RewriteLM(REWRITE_TAIL, f"```\n{REWRITTEN}\n```")
+    strategy = build_rewrite(lm)
+    strategy.bind_reflection_prompt_template({"sys": template})
+    strategy.reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    assert str(lm.calls[1]).startswith(f"Doc:\n{PROMPT}\nEvidence:")
+
+
+def test_unchanged_rewrite_is_dropped() -> None:
+    """Drop a rewrite that returns the parent text."""
+    lm = RewriteLM(REWRITE_TAIL, f"```\n{PROMPT}\n```")
+    proposal, _ = build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    assert proposal.new_texts == {}
+    assert proposal.metadata["three_role_actions"][0]["attempt_status"] == "dropped"
+    assert proposal.metadata["react_v2_dropped"] == ["sys"]
+
+
+def test_rewrite_controller_failure_drops_only_the_job() -> None:
+    """Skip the rewrite call when the Controller gives no usable direction."""
+    lm = RewriteLM("no distribution here", "unused")
+    proposal, _ = build_rewrite(lm).reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    assert proposal.new_texts == {}
+    assert len(lm.calls) == 1
+    assert proposal.metadata["controller_failures"][0]["component"] == "sys"
+
+
+def test_rewrite_run_contract_names_the_rewrite_editor() -> None:
+    """Hash the section-free prompt and describe the one-call rewrite instead of the ReAct editor."""
+    contract = build_rewrite(RewriteLM("", "")).run_contract({"sys": PROMPT})
+    assert contract["controller"]["factorization"] == "free_direction_rewrite"
+    assert contract["controller"]["prompt_sha256"] == prompt_sha256(
+        FREE_DIRECTION_REWRITE_PROMPT, DIRECTION_FEEDBACK_GUIDANCE
+    )
+    assert contract["max_proposer_model_calls"] == 1
+    assert contract["react_execution"]["scope"] == "whole_document"
+    assert contract["react_execution"]["prompt_sha256"] == prompt_sha256(
+        InstructionProposalSignature.default_prompt_template, REWRITE_DIRECTION_SUFFIX
+    )
+
+
+def test_rewrite_condition_is_wired_like_free_vs() -> None:
+    """Register the rewrite arm as an opt-in level-1 directed condition."""
+    parser = argparse.ArgumentParser()
+    add_variant_arguments(parser)
+    condition = "react_v2_free_vs_rewrite"
+    assert condition in DIRECTED_CONDITIONS and condition in OPT_IN_CONDITIONS and condition not in CONDITIONS
+    assert benchmark_runner.DIRECTED_STRATEGIES[condition] is FreeDirectionRewriteReflectionLM
+    assert variant_settings(parser.parse_args(["--condition", condition]), condition)["reflection_level"] == 1
+    for flags in (["--reflection-level", "2"], ["--editor-mode", "single_call"]):
+        with pytest.raises(ValueError, match=condition):
+            variant_settings(parser.parse_args(["--condition", condition, *flags]), condition)

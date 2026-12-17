@@ -62,7 +62,10 @@ from gepa.proposer.reflective_mutation.counterfactual import (
     CounterfactualReflectionLM,
     counterfactual_policy_contract,
 )
-from gepa.proposer.reflective_mutation.free_direction import FreeDirectionReflectionLM
+from gepa.proposer.reflective_mutation.free_direction import (
+    FreeDirectionReflectionLM,
+    FreeDirectionRewriteReflectionLM,
+)
 from gepa.proposer.reflective_mutation.three_role import ThreeRoleReflectionLM
 from gepa.response_journal import stable_api_base_identity
 from gepa.strategies.action_space import (
@@ -84,7 +87,10 @@ from gepa.utils.stop_condition import MaxCandidateProposalsStopper
 
 RUN_CONTRACT_FILENAME = "benchmark-run-contract.json"
 # Level-1 FOREST arms whose Controller menu replaces the fixed catalog.
-DIRECTED_STRATEGIES: dict[str, type[ThreeRoleReflectionLM]] = {"react_v2_free_vs": FreeDirectionReflectionLM}
+DIRECTED_STRATEGIES: dict[str, type[ThreeRoleReflectionLM]] = {
+    "react_v2_free_vs": FreeDirectionReflectionLM,
+    "react_v2_free_vs_rewrite": FreeDirectionRewriteReflectionLM,
+}
 TemplateFamily = Literal["generic", "openai", "anthropic", "google", "alibaba"]
 
 
@@ -578,7 +584,9 @@ def _run_condition_locked(
     if definition.runtime.get("task_continuation") and "api_base" in proposer_identity_kwargs:
         proposer_identity_kwargs["api_base"] = stable_api_base_identity(proposer_identity_kwargs["api_base"])
     # FOREST strategies write their own prompts. The other conditions render these per-component templates.
-    reflection_templates = {} if condition in FOREST_CONDITIONS else definition.reflection_prompt_templates
+    # The whole-document rewrite arm renders vanilla's prompt, so it keeps the templates too.
+    own_prompts = condition in FOREST_CONDITIONS and condition != "react_v2_free_vs_rewrite"
+    reflection_templates = {} if own_prompts else definition.reflection_prompt_templates
     contract = {
         "schema_version": 2,
         "identity": identity,

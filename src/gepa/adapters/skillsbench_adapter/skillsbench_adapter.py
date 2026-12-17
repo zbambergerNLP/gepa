@@ -382,6 +382,11 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 continue
             result = json.loads((rollout_dir / "result.json").read_text())
             reward = (result.get("rewards") or {}).get("reward")
+            if _has_newer_attempt(rollout_dir, task_id):
+                # BenchFlow retried this attempt, and its final attempt failed before the agent. That final
+                # attempt has no reward, so the task scores 0.0 as in BenchFlow's summary. This attempt
+                # still gives reflection the trace and error of the agent's work.
+                reward = None
             error = _result_error(result)
             outputs.append(
                 {
@@ -584,6 +589,12 @@ def _feedback(trajectory: SkillsBenchTrajectory) -> str:
 
 
 _AGENT_WORK_FIELDS = ("n_input_tokens", "n_output_tokens", "n_cache_read_tokens", "total_tokens")
+
+
+def _has_newer_attempt(rollout_dir: Path, task_id: str) -> bool:
+    """Return True when the job has a newer rollout of the task than this one."""
+    mtime = (rollout_dir / "result.json").stat().st_mtime
+    return any(f.stat().st_mtime > mtime for f in rollout_dir.parent.glob(f"{task_id}__*/result.json"))
 
 
 def _sandbox_failed_before_agent(result: Mapping[str, Any]) -> bool:

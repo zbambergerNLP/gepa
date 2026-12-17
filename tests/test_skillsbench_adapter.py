@@ -404,6 +404,24 @@ def test_startup_failure_after_an_attempt_where_the_agent_worked_is_not_retried(
     assert "ran out of memory" in result.outputs[0]["error"]
 
 
+def test_rewarded_attempt_that_benchflow_retried_scores_zero(tmp_path, skillsbench):
+    adapter, _ = _adapter(tmp_path, skillsbench, {})
+
+    def idle_then_startup_failure(command):
+        job_dir = adapter.config.jobs_dir / _value_after(command, "--job-name")[0]
+        _write_rollout(job_dir, "a", reward=1.0, error="agent went idle", suffix="retried")
+        os.utime(job_dir / "a__retried" / "result.json", (1_000_000, 1_000_000))
+        _write_rollout(job_dir, "a", reward=None, error="ExecTimeoutError", n_tool_calls=0, suffix="final")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    adapter._runner = idle_then_startup_failure
+    result = adapter.evaluate([{"task_id": "a"}], {"instruction": "x"})
+    # BenchFlow's final attempt has no reward, so the task scores 0.0, but reflection sees the agent's work.
+    assert result.scores == [0.0]
+    assert result.outputs[0]["reward"] is None
+    assert result.outputs[0]["rollout_dir"].endswith("a__retried")
+
+
 def test_long_startup_error_is_clipped(tmp_path, skillsbench):
     log = "build step\n" * 20_000
     adapter, _ = _adapter(tmp_path, skillsbench, {"a": {"reward": None, "error": log, "n_tool_calls": 0}})

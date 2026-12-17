@@ -625,6 +625,10 @@ def _sandbox_failed_before_agent(result: Mapping[str, Any]) -> bool:
     """Return True for an unscored trial whose agent made no tool call, used no tokens and got no model reply."""
     if result.get("rewards") is not None or result.get("n_tool_calls"):
         return False
+    # The verifier runs only after the agent phase, and BenchFlow times agent_setup only once the sandbox
+    # started. Scripted agents (oracle, nop) leave no tool calls or tokens, so these show that they ran.
+    if result.get("verifier_error") or result.get("verifier_status") or "agent_setup" in (result.get("timing") or {}):
+        return False
     agent_result = result.get("agent_result") or {}
     if any(result.get(field) or agent_result.get(field) for field in _AGENT_WORK_FIELDS):
         return False

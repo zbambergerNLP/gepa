@@ -369,6 +369,10 @@ def test_sandbox_failure_that_repeats_scores_zero_with_its_error(tmp_path, skill
         {"reward": None, "error": "verifier crashed", "n_tool_calls": 0, "n_input_tokens": 900},
         {"reward": None, "error": "verifier crashed", "n_tool_calls": 0, "n_cache_read_tokens": 900},
         {"reward": None, "error": "verifier crashed", "n_tool_calls": 0, "agent_outcome": {"last_http_status": 200}},
+        # The verifier ran or the agent was set up, for example a scripted agent (oracle, nop) with no tokens.
+        {"reward": None, "n_tool_calls": 0, "verifier_error": "VerifierTimeoutError: verifier timed out"},
+        {"reward": None, "n_tool_calls": 0, "verifier_status": "error"},
+        {"reward": None, "n_tool_calls": 0, "timing": {"agent_setup": 3.0}},
         # A scored trial is final, even with no tool calls.
         {"reward": 0.0, "n_tool_calls": 0},
     ],

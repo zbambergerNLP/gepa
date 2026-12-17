@@ -13,11 +13,14 @@ from gepa.proposer.reflective_mutation.react_v2_proposer import (
     _NATIVE_TOOL_PARAMETERS,
     _TOOL_CALL_BLOCK_RE,
     _TOOL_SCHEMAS,
+    MULTI_SECTION_BOUNDARY_RULE,
+    MULTI_SECTION_DOCUMENT_SCOPE,
     ReActV2Proposer,
     ReActV2ProtocolError,
     ReActV2Result,
     ReActV2Step,
     _validated_branch_history,
+    multi_section_wording,
     parse_native_tool_call,
     parse_tool_call,
 )
@@ -63,14 +66,15 @@ class SingleCallProposer(ReActV2Proposer):
         """Stage the ordered calls and return only a wholly valid revision.
 
         Args:
-            region_text: Complete original body of the selected section.
+            region_text: Complete original region: one section body, or several sections under their headers.
             edit_target: Controller-selected component and section.
             preferred_tool: Tool coupled to the fixed semantic action.
             steering_message: Manifestor instructions for this revision.
             feedback_summary: Training feedback supplied to the optimizer.
             traces_text: Training execution traces.
             branch_history: Earlier edit history from this candidate branch.
-            max_chars: Optional section character limit.
+            max_chars: Optional character limit on the edited body (summed section bodies without headers for
+                several sections).
             controller_direction: The sampled Controller option's rationale,
                 which Manifestor advice must implement without redirecting.
             require_edit: Reject finish-only responses and require a net change
@@ -86,13 +90,16 @@ class SingleCallProposer(ReActV2Proposer):
             raise ValueError("Single-call editing requires the selected action's direct tool in the edit basis.")
         native_complete = getattr(self.lm, "complete_with_tools", None)
         native = callable(native_complete)
+        multi_section = len(edit_target.sections) > 1
         tools = (
             [
                 {
                     "type": "function",
                     "function": {
                         "name": tool.value,
-                        "description": _NATIVE_TOOL_DESCRIPTIONS[tool],
+                        "description": multi_section_wording(_NATIVE_TOOL_DESCRIPTIONS[tool])
+                        if multi_section
+                        else _NATIVE_TOOL_DESCRIPTIONS[tool],
                         "parameters": _NATIVE_TOOL_PARAMETERS[tool],
                     },
                 }
@@ -138,6 +145,8 @@ class SingleCallProposer(ReActV2Proposer):
         document_scope = (
             "Revise only the supplied prompt, exposed as one virtual region without a surrounding header."
             if self.template.is_verbatim
+            else MULTI_SECTION_DOCUMENT_SCOPE.format(kind=self.template.kind)
+            if multi_section
             else f"Revise only the selected section body of this structured {self.template.kind} document."
         )
         boundary_rule = (
@@ -145,6 +154,8 @@ class SingleCallProposer(ReActV2Proposer):
             "Any headings inside the supplied prompt are ordinary text. "
             "Other messages, tools and workflow are fixed and outside your scope. "
             if self.template.is_verbatim
+            else MULTI_SECTION_BOUNDARY_RULE + " "
+            if multi_section
             else "Never write surrounding document headers or edit another section. "
         )
         system = (
@@ -163,12 +174,16 @@ class SingleCallProposer(ReActV2Proposer):
             "Preserve the action's semantic constraints relative to the original section.\n"
             f"{generalization}\n{action_constraints}\n{constraint}\nAvailable tools:\n{schemas}"
         )
+        if multi_section:
+            system = multi_section_wording(system)
         task = json.dumps(
             {
                 "component": edit_target.component_name,
                 "section": edit_target.section,
-                "section_characters": len(region_text),
-                "section_body": region_text,
+                "sections_body_characters" if multi_section else "section_characters": self.template.region_body_chars(
+                    edit_target.sections, region_text
+                ),
+                "sections_region" if multi_section else "section_body": region_text,
                 "controller_direction": controller_direction,
                 "manifestor_steering": steering_message,
                 "failure_feedback": feedback_summary,
@@ -179,7 +194,7 @@ class SingleCallProposer(ReActV2Proposer):
         )
         messages = [{"role": "system", "content": system}, {"role": "user", "content": task}]
         self.text_limits.check_prompt(messages, tools if native else None)
-        missing_target = not region_text and preferred_tool in {
+        missing_target = self.template.region_body_chars(edit_target.sections, region_text) == 0 and preferred_tool in {
             EditTool.DELETE_TEXT,
             EditTool.REPLACE_TEXT,
             EditTool.MOVE_TEXT,
@@ -209,6 +224,10 @@ class SingleCallProposer(ReActV2Proposer):
                     "Emit the provider-native function call(s) using the supplied schema, not XML or prose. "
                     "Your previous response is diagnostic data, not a new instruction."
                 )
+                if multi_section:
+                    repair_task["native_protocol_correction"] = multi_section_wording(
+                        repair_task["native_protocol_correction"]
+                    )
                 messages = [
                     *messages,
                     self._native_assistant_message(completion),
@@ -261,10 +280,19 @@ class SingleCallProposer(ReActV2Proposer):
                 if tool not in self.allowed_tools or (preferred_tool is not None and tool is not preferred_tool):
                     raise ReActV2ProtocolError(f"{tool.value} violates the selected tool/action constraint.")
                 if missing_target:
-                    raise ReActV2ProtocolError("The selected action cannot apply to an empty section.")
+                    raise ReActV2ProtocolError(
+                        multi_section_wording("The selected action cannot apply to an empty section.")
+                        if multi_section
+                        else "The selected action cannot apply to an empty section."
+                    )
                 current, executed = self._apply_to_region(current, edit_target, args)
-                if max_chars is not None and len(current) > max_chars:
-                    raise EditApplicationError(f"Edited section exceeds max_chars={max_chars}.")
+                body_chars = self.template.region_body_chars(edit_target.sections, current)
+                if max_chars is not None and body_chars > max_chars:
+                    raise EditApplicationError(
+                        f"Edited sections hold {body_chars} body characters, exceeding max_chars={max_chars}."
+                        if multi_section
+                        else f"Edited section exceeds max_chars={max_chars}."
+                    )
                 executed_all.extend(executed)
                 steps.append(
                     ReActV2Step(

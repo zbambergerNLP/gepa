@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from gepa.lm import NativeToolCall, ToolCompletion
@@ -50,7 +50,8 @@ class ReActV2Step:
         observation: Tool result or protocol error returned to the next turn.
         error: Error text for a rejected action, otherwise ``None``.
         executed_edit: Atomic insert/delete operations produced by a valid tool.
-        region_text: Complete selected-section body after the step.
+        region_text: Complete selected region after the step: one section body, or several sections
+            under their headers.
     """
 
     turn: int
@@ -67,7 +68,8 @@ class ReActV2Result:
     """Outcome of one ReAct V2 proposal.
 
     Attributes:
-        new_text: Edited section body, or the untouched body when the proposal is dropped.
+        new_text: Edited region (one section body, or several sections under their headers), or the
+            untouched region when the proposal is dropped.
         changed: Whether a completed proposal changed the component.
         executed_edit: Atomic insert/delete log across all successful tool calls.
         iterations: Assistant turns consumed.
@@ -190,6 +192,75 @@ Available tools:
 {completion_rule}
 """
 
+# Scope rules for a region of several sections; one section keeps the rules above unchanged.
+MULTI_SECTION_DOCUMENT_SCOPE = (
+    "Revise only the selected sections of this structured {kind} document. The region shows each selected "
+    "section under its `## <Section>` header."
+)
+MULTI_SECTION_BOUNDARY_RULE = (
+    "The harness owns the rest of the document. Keep each `## <Section>` header of the region once and in its "
+    "order, and never write another header. Every target and non-empty anchor must come from the region."
+)
+
+MULTI_SECTION_EMPTY_FILL = (
+    "To fill an empty section, anchor on its `## <Section>` header and start the text with a newline."
+)
+
+# Singular phrases in shared editor prompts and their wording for a region of several sections.
+MULTI_SECTION_WORDING: tuple[tuple[str, str], ...] = (
+    (
+        'INSERT_TEXT accepts anchor="" to append with where="after", including when the selected section is empty.',
+        'INSERT_TEXT accepts anchor="" to append with where="after" at the end of the region. '
+        + MULTI_SECTION_EMPTY_FILL,
+    ),
+    (
+        "use an empty anchor to append to the selected region, including an empty section.",
+        "use an empty anchor to append at the end of the selected region. " + MULTI_SECTION_EMPTY_FILL,
+    ),
+    (
+        "INSERT_TEXT accepts an empty anchor to append, including to an empty section.",
+        "INSERT_TEXT accepts an empty anchor to append at the end of the region. " + MULTI_SECTION_EMPTY_FILL,
+    ),
+    (
+        "or use an empty anchor to append, including when the selected section is empty.",
+        "or use an empty anchor to append at the end of the region. " + MULTI_SECTION_EMPTY_FILL,
+    ),
+    (
+        "Both target and anchor must occur inside the current section.",
+        "Both target and anchor must occur inside the selected sections.",
+    ),
+    ("The selected section is empty.", "The selected sections are empty."),
+    ("cannot apply to an empty section.", "cannot apply to empty sections."),
+    ("The selected\nbody is shown", "The selected\nregion is shown"),
+    (
+        "An empty\nstring means the section has no text. If the selected action cannot apply to that body,",
+        "An empty\nsection has no text under its header. If the selected action cannot apply to that region,",
+    ),
+    ("within the selected section", "within the selected sections"),
+    ("within this selected section", "within these selected sections"),
+    ("within this section", "within these sections"),
+    ("the original section", "the original sections"),
+    ("to a temporary section", "to a temporary copy of the region"),
+    ("match the section as it will exist", "match the region as it will exist"),
+    ("Decode the JSON section string", "Decode the JSON region string"),
+    ("Keep the same action, section and", "Keep the same action, sections and"),
+)
+
+
+def multi_section_wording(text: str) -> str:
+    """Rewrite singular editor-prompt phrases for a region of several sections.
+
+    Args:
+        text: Prompt text written for one selected section.
+
+    Returns:
+        The same text with each phrase in ``MULTI_SECTION_WORDING`` made plural.
+    """
+    for singular, plural in MULTI_SECTION_WORDING:
+        text = text.replace(singular, plural)
+    return text
+
+
 REACT_V2_TASK_PROMPT = """\
 ## Selected component and region
 Component: {component}
@@ -198,7 +269,7 @@ Region: {region}
 ## Controller direction (verbatim rationale as a JSON string, or null when unavailable)
 {controller_direction}
 
-## Current selected section body ({region_chars} characters; JSON string)
+## Current selected {region_label} ({region_chars} characters; JSON string)
 {region_json}
 
 ## Failure feedback
@@ -535,6 +606,20 @@ class ReActV2Proposer:
         self.logger = logger
         self.text_limits = resolve_text_limits(text_limits)
 
+    def _region_chars(self, edit_target: EditTarget, region: str) -> str:
+        """Describe the character count of a region as the editor prompt shows it.
+
+        Args:
+            edit_target: Controller-selected named section or sections.
+            region: Region text in the format of ``DocumentTemplate.region_text``.
+
+        Returns:
+            The region length for one section, or the summed body length with a
+            ``body`` qualifier for several sections, which is what ``max_chars`` counts.
+        """
+        chars = self.template.region_body_chars(edit_target.sections, region)
+        return f"{chars} body" if len(edit_target.sections) > 1 else str(chars)
+
     def _initial_messages(
         self,
         region_text: str,
@@ -551,7 +636,8 @@ class ReActV2Proposer:
         """Build the conversation prefix with steering in the user task.
 
         Args:
-            region_text: Complete body of the Controller-selected section.
+            region_text: Complete Controller-selected region: one section body, or several sections
+                under their headers.
             edit_target: Controller-selected region.
             preferred_tool: Tool directly coupled to a semantic action, if any.
             steering_message: Manifested semantic steering text.
@@ -567,7 +653,7 @@ class ReActV2Proposer:
         direct_tool = preferred_tool if preferred_tool is not None and preferred_tool in self.allowed_tools else None
         lowered_tool = _lowered_semantic_tool(preferred_tool, self.allowed_tools)
         if (
-            region_text == ""
+            self.template.region_body_chars(edit_target.sections, region_text) == 0
             and preferred_tool is not None
             and preferred_tool in (EditTool.DELETE_TEXT, EditTool.REPLACE_TEXT, EditTool.MOVE_TEXT)
         ):
@@ -618,10 +704,13 @@ class ReActV2Proposer:
                 "(the configured callable has no native-tool interface)"
             )
             tool_schemas = "\n\n".join(_TOOL_SCHEMAS[tool] for tool in self.allowed_tools)
+        multi_section = len(edit_target.sections) > 1
         system = REACT_V2_SYSTEM_PROMPT.format(
             document_scope=(
                 "Revise only the supplied prompt, exposed as one virtual region without a surrounding header."
                 if self.template.is_verbatim
+                else MULTI_SECTION_DOCUMENT_SCOPE.format(kind=self.template.kind)
+                if multi_section
                 else f"Revise only the selected section body of this structured {self.template.kind} document."
             ),
             boundary_rule=(
@@ -629,6 +718,8 @@ class ReActV2Proposer:
                 "Any headings inside the supplied prompt are ordinary text. Every target and non-empty anchor "
                 "must come from that prompt. Other messages, tools and workflow are fixed and outside your scope."
                 if self.template.is_verbatim
+                else MULTI_SECTION_BOUNDARY_RULE
+                if multi_section
                 else "The harness owns the surrounding document and its headers. You receive only one section body. "
                 "Never write\na `## <Section>` header; every target and non-empty anchor must come from the selected body."
             ),
@@ -637,11 +728,14 @@ class ReActV2Proposer:
             completion_rule=completion_rule,
         )
         system += "\n" + GENERALIZATION_GUIDANCE + "\n" + CONTROLLER_AUTHORITY_GUIDANCE
+        if multi_section:
+            system = multi_section_wording(system)
         task = REACT_V2_TASK_PROMPT.format(
             component=edit_target.component_name,
             region=edit_target.section,
+            region_label="sections region" if multi_section else "section body",
             controller_direction=json.dumps(controller_direction, ensure_ascii=False),
-            region_chars=len(region_text),
+            region_chars=self._region_chars(edit_target, region_text),
             region_json=json.dumps(region_text, ensure_ascii=False),
             feedback=feedback_summary,
             traces=traces_text,
@@ -736,22 +830,43 @@ class ReActV2Proposer:
         edit_target: EditTarget,
         args: EditArgs,
     ) -> tuple[str, list[str]]:
-        """Apply typed arguments inside the selected section body.
+        """Apply typed arguments inside the selected region.
 
         Args:
-            region_text: Current complete selected-section body.
-            edit_target: Named section used to validate the resulting body.
+            region_text: Current complete selected region: one section body, or several sections
+                under their headers.
+            edit_target: Named section or sections used to validate the resulting region.
             args: Parsed tool arguments.
 
         Returns:
-            Updated selected-section body and atomic log.
+            Updated selected region and atomic log.
+
+        In a multi-section region, an INSERT_TEXT or MOVE_TEXT anchor that is exactly a selected
+        ``## <Section>`` header matches that header line only, not the same text inside a body line
+        such as ``### <Section> notes``.
 
         Raises:
             EditApplicationError: The literal target or anchor is invalid.
-            MalformedDocumentError: The result contains a section header.
+            MalformedDocumentError: The result contains a section header that
+                the region does not allow.
         """
-        new_region, executed = apply_edit(region_text, args)
-        self.template.replace_section_body("", edit_target.section, new_region)
+        header = (
+            re.search(rf"(?m)^{re.escape(args.anchor)}$", region_text)
+            if len(edit_target.sections) > 1
+            and isinstance(args, InsertTextArgs | MoveTextArgs)
+            and args.anchor in {f"## {section}" for section in edit_target.sections}
+            else None
+        )
+        if header is not None and isinstance(args, InsertTextArgs | MoveTextArgs):
+            # Swap the header line for a unique marker so apply_edit anchors on that line.
+            marker = "\x00header\x00"
+            marked = region_text[: header.start()] + marker + region_text[header.end() :]
+            new_region, executed = apply_edit(marked, replace(args, anchor=marker))
+            new_region = new_region.replace(marker, args.anchor)
+            executed = [line.replace(repr(marker), repr(args.anchor)) for line in executed]
+        else:
+            new_region, executed = apply_edit(region_text, args)
+        self.template.replace_region("", edit_target.sections, new_region)
         return new_region, executed
 
     def propose(
@@ -770,15 +885,17 @@ class ReActV2Proposer:
         """Run ReAct V2 until explicit finish succeeds or a configured limit ends it.
 
         Args:
-            region_text: Complete body of the Controller-selected section.
-            edit_target: Controller-selected named section.
+            region_text: Complete Controller-selected region: one section body, or several sections
+                under their headers.
+            edit_target: Controller-selected named section or sections.
             preferred_tool: Direct tool coupled to the semantic action. ``None``
                 means the proposer is operating directly over the configured basis.
             steering_message: Manifestor steering delivered as part of the user task.
             feedback_summary: Minibatch failure feedback.
             traces_text: Execution traces grounding the revision.
             branch_history: User/assistant messages from this parent candidate's lineage only.
-            max_chars: Maximum completed section-body length, or ``None`` for no limit.
+            max_chars: Maximum completed body length (summed section bodies without headers for several
+                sections), or ``None`` for no limit.
             controller_direction: Rationale for the sampled Controller option,
                 supplied independently of Manifestor steering.
 
@@ -799,7 +916,9 @@ class ReActV2Proposer:
                     "type": "function",
                     "function": {
                         "name": tool.value,
-                        "description": _NATIVE_TOOL_DESCRIPTIONS[tool],
+                        "description": multi_section_wording(_NATIVE_TOOL_DESCRIPTIONS[tool])
+                        if len(edit_target.sections) > 1
+                        else _NATIVE_TOOL_DESCRIPTIONS[tool],
                         "parameters": _NATIVE_TOOL_PARAMETERS[tool],
                     },
                 }
@@ -827,8 +946,10 @@ class ReActV2Proposer:
             native_tools=use_native_tools,
             controller_direction=controller_direction,
         )
+        multi_section = len(edit_target.sections) > 1
+        region_noun = "sections" if multi_section else "section"
         current = region_text
-        missing_target = region_text == "" and preferred_tool in (
+        missing_target = self.template.region_body_chars(edit_target.sections, region_text) == 0 and preferred_tool in (
             EditTool.DELETE_TEXT,
             EditTool.REPLACE_TEXT,
             EditTool.MOVE_TEXT,
@@ -996,7 +1117,7 @@ class ReActV2Proposer:
                         expected_region, _ = self._apply_to_region(lowering_region, edit_target, direct_args)
                         if expected_region == lowering_region:
                             raise ReActV2ProtocolError(
-                                f"The {lowered_tool.value} lowering must change the section before this pair; "
+                                f"The {lowered_tool.value} lowering must change the {region_noun} before this pair; "
                                 "choose a distinct replacement or MOVE_TEXT destination."
                             )
                 if self.max_tool_calls is not None and valid_calls >= self.max_tool_calls:
@@ -1008,22 +1129,27 @@ class ReActV2Proposer:
                     assert lowered_tool is not None
                     raise ReActV2ProtocolError(
                         f"The INSERT_TEXT call does not reproduce one {lowered_tool.value} operation "
-                        "on the section before this pair. Use the exact deleted location for REPLACE_TEXT, or the "
-                        "same destination anchor and placement as MOVE_TEXT."
+                        f"on the {region_noun} before this pair. Use the exact deleted location for REPLACE_TEXT, "
+                        "or the same destination anchor and placement as MOVE_TEXT."
                     )
                 if new_region == current:
                     raise EditApplicationError(f"{tool.value} produced no text change.")
-                if max_chars is not None and len(new_region) > max_chars:
-                    raise EditApplicationError(
-                        f"Edited section is {len(new_region)} characters, exceeding max_chars={max_chars}."
-                    )
+                if max_chars is not None:
+                    body_chars = self.template.region_body_chars(edit_target.sections, new_region)
+                    if body_chars > max_chars:
+                        raise EditApplicationError(
+                            f"Edited {region_noun} {'hold' if multi_section else 'is'} {body_chars}"
+                            f"{' body' if multi_section else ''} characters, "
+                            f"exceeding max_chars={max_chars}."
+                        )
             except (ReActV2ProtocolError, EditApplicationError, MalformedDocumentError) as exc:
                 error = str(exc)
                 observation = (
-                    f"ERROR: {error}\nThe selected section is unchanged. "
-                    "Use only its exact text below, not feedback or traces. "
+                    f"ERROR: {error}\nThe selected {region_noun} {'are' if multi_section else 'is'} unchanged. "
+                    f"Use only {'their' if multi_section else 'its'} exact text below, not feedback or traces. "
                     "Correct the call, or emit <finish> explaining why the selected action cannot apply.\n"
-                    f"Latest selected section body ({len(current)} characters; JSON string):\n"
+                    f"Latest selected {region_noun} {'region' if multi_section else 'body'} "
+                    f"({self._region_chars(edit_target, current)} characters; JSON string):\n"
                     f"{json.dumps(current, ensure_ascii=False)}"
                 )
                 steps.append(
@@ -1051,7 +1177,7 @@ class ReActV2Proposer:
             executed_all.extend(executed)
             observation = (
                 f"OK: {tool.value} applied.\n"
-                f"Latest selected region ({len(new_region)} characters; JSON string):\n"
+                f"Latest selected region ({self._region_chars(edit_target, new_region)} characters; JSON string):\n"
                 f"{json.dumps(new_region, ensure_ascii=False)}"
             )
             steps.append(

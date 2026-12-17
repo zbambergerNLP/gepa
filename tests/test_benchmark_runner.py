@@ -453,11 +453,11 @@ def test_real_optimizer_pilots_cover_supported_variants_without_test_leakage(
         assert controller["factorization"] == "free_direction_region"
         assert len(controller["prompt_sha256"]) == 64
     if condition == "react_v2_free_vs_rewrite":
-        # The section-free Controller ran, and its contract names the one-call rewrite editor.
+        # The rewrite Controller ran, and its contract names the one-call named-section rewrite.
         assert any("Write free-form edit directions" in str(call) for model in models for call in model.calls)
         reflection = json.loads((directory / REFLECTION_RUN_CONTRACT_FILENAME).read_text())
         assert reflection["controller"]["factorization"] == "free_direction_rewrite"
-        assert reflection["react_execution"]["scope"] == "whole_document"
+        assert reflection["react_execution"]["scope"] == "named_sections"
     winner = json.loads((directory / "pilot-winner.json").read_text())
     assert winner["selection_split"] == "train"
     assert "validation_score" not in winner

@@ -12,9 +12,10 @@ The matched control is ``react_v2 --reflection-level 1``: a region-only menu,
 tail verbalized sampling with ``k=5``, no Manifestor and the ReAct editor. It is
 not the default level-2 ``react_v2`` arm. Only the Controller menu differs.
 
-:class:`FreeDirectionRewriteReflectionLM` is the ablation with no action space.
-Its Controller writes directions with no section, the same tail draw picks one,
-and one vanilla GEPA instruction-proposal call rewrites the whole component.
+:class:`FreeDirectionRewriteReflectionLM` is the ablation with no edit actions.
+Its Controller writes directions that each name one or more sections, the same
+tail draw picks one, and one vanilla GEPA instruction-proposal call rewrites the
+component. Only the named sections of that rewrite are kept.
 """
 
 from __future__ import annotations
@@ -39,7 +40,12 @@ from gepa.strategies.action_space import (
     SelectableItemT,
     VerbalizedActionSelector,
 )
-from gepa.strategies.document_template import DocumentTemplate, EditTarget
+from gepa.strategies.document_template import (
+    MULTI_SECTION_JOINER,
+    DocumentTemplate,
+    EditTarget,
+    MalformedDocumentError,
+)
 from gepa.strategies.forest_constants import VERBALIZED_SELECTION
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.intervention import ControllerChoice
@@ -91,13 +97,35 @@ Return:
 
 _SECTION_RULE = "In <section>, name the one document section the edit should change. "
 _SECTION_TAG = "<section>section name</section>\n"
-# The no-action-space prompt: the same text with no section rule and no section tag.
+# Separates the section names of one rewrite direction. Template section names contain neither mark.
+SECTION_NAME_SEPARATORS = r"[;,]"
+# The rewrite prompt: each direction names one or more sections, and the editor rewrites only those.
 FREE_DIRECTION_REWRITE_PROMPT = FREE_DIRECTION_PROMPT.replace(
+    _SECTION_RULE,
+    "In <section>, name one or more document sections the edit should change, separated by semicolons. "
+    "The editor rewrites only those sections to realize the drawn direction. ",
+).replace(_SECTION_TAG, "<section>section name; another section name</section>\n")
+
+# The rewrite prompt for a verbatim component: it has one section, so the editor rewrites the whole text.
+VERBATIM_REWRITE_PROMPT = FREE_DIRECTION_PROMPT.replace(
     _SECTION_RULE, "The editor rewrites the whole document to realize the drawn direction. "
 ).replace(_SECTION_TAG, "")
 
-# Appended to vanilla GEPA's instruction-proposal prompt for the whole-document rewrite.
+# Appended to vanilla GEPA's instruction-proposal prompt for the named-section rewrite.
 REWRITE_DIRECTION_SUFFIX = """
+
+## Direction for this edit
+{direction}
+
+## Sections to change
+{sections}
+
+Write the new text so that it applies this direction. Change only the sections listed above. \
+Keep their '## <Section>' headers. Text outside these sections is taken from the current text. \
+Use the output format that the task above asks for."""
+
+# A verbatim prompt has no section headers, so its rewrite names no sections.
+VERBATIM_REWRITE_DIRECTION_SUFFIX = """
 
 ## Direction for this edit
 {direction}
@@ -105,16 +133,15 @@ REWRITE_DIRECTION_SUFFIX = """
 Write the new text so that it applies this direction. Keep the parts of the current text that still work. \
 Use the output format that the task above asks for."""
 
-DOCUMENT_SCOPE = "document"
 SECTION_SCOPE = "section"
-# Region label of a whole-document rewrite. It is not a template section.
-WHOLE_DOCUMENT_REGION = "whole_document"
+# Each direction names one or more sections, and one call rewrites only those sections.
+NAMED_SECTIONS_SCOPE = "named_sections"
 
 REWRITE_EXECUTION_CONTRACT = {
-    "version": 1,
-    "completion": "single_call_full_text",
-    "scope": "whole_document",
-    "prompt": "instruction_proposal_plus_direction",
+    "version": 2,
+    "completion": "single_call_named_section_splice",
+    "scope": NAMED_SECTIONS_SCOPE,
+    "prompt": "instruction_proposal_plus_direction_and_sections",
     "unchanged_finish": "discard_proposal",
     "max_iterations": 1,
     "max_tool_calls": 0,
@@ -271,9 +298,15 @@ class FreeDirectionSelector(SectionedSelector[DirectionSlot]):
 
 
 class FreeDirectionRewriteSelector(SectionedSelector[DirectionSlot]):
-    """Tail selector over free-form direction slots whose prompt names no section."""
+    """Tail selector over free-form direction slots that each name one or more sections."""
 
     prompt_template = FREE_DIRECTION_REWRITE_PROMPT
+
+
+class VerbatimRewriteSelector(SectionedSelector[DirectionSlot]):
+    """Tail selector over free-form direction slots for a verbatim component; it names no section."""
+
+    prompt_template = VERBATIM_REWRITE_PROMPT
 
 
 def direction_slots(k: int) -> list[DirectionSlot]:
@@ -314,6 +347,31 @@ def resolve_section(template: DocumentTemplate, requested: str | None, rng: rand
     return rng.choice(sections), True
 
 
+def resolve_sections(
+    template: DocumentTemplate, requested: str | None, rng: random.Random
+) -> tuple[list[str], list[str], bool]:
+    """Map a list of requested section names to template sections.
+
+    Args:
+        template: Template of the edited component.
+        requested: Section names from the Controller, separated by semicolons
+            or commas, or ``None``.
+        rng: RNG for the uniform fallback draw.
+
+    Returns:
+        The matched sections in template order, the requested names that match
+        no section, and ``False``. When no name matches, one uniformly drawn
+        section and ``True``.
+    """
+    names = [name for name in re.split(SECTION_NAME_SEPARATORS, requested or "") if name.strip()]
+    keys = {_section_key(section): section for section in template.sections}
+    matched = {keys[_section_key(name)] for name in names if _section_key(name) in keys}
+    unknown = [name.strip() for name in names if _section_key(name) not in keys]
+    if not matched:
+        return [rng.choice(list(template.sections))], unknown, True
+    return [section for section in template.sections if section in matched], unknown, False
+
+
 class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
     """Level-1 ReAct V2 reflection with free-form Controller directions.
 
@@ -325,9 +383,11 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
     menu_source = FREE_DIRECTION_MENU_SOURCE
     controller_factorization = "free_direction_region"
     # SECTION_SCOPE: each direction names a section, and the ReAct editor edits that section.
-    # DOCUMENT_SCOPE: directions name no section, and the edit rewrites the whole component.
+    # NAMED_SECTIONS_SCOPE: each direction names one or more sections, and one call rewrites only those.
     scope = SECTION_SCOPE
     selector_cls: type[SectionedSelector[DirectionSlot]] = FreeDirectionSelector
+    # Selector for a verbatim component in a named-section rewrite; None uses selector_cls.
+    verbatim_selector_cls: type[SectionedSelector[DirectionSlot]] | None = None
     controller_prompt = FREE_DIRECTION_PROMPT
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -355,15 +415,15 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
 
         Returns:
             The component template, the Controller view (the section inventory,
-            or the raw document at document scope) and the clipped structured
-            training evidence.
+            or the raw text of a verbatim component in a named-section rewrite)
+            and the clipped structured training evidence.
         """
         template = self.templates[self._component_kind(name)]
         traces = clip_text(
             _summarize_traces(reflective_dataset[name]),
             self.text_limits.controller_feedback_chars,
         )
-        if self.scope == DOCUMENT_SCOPE:
+        if self.scope == NAMED_SECTIONS_SCOPE and template.is_verbatim:
             return template, candidate[name], traces
         sections = template.parse(candidate[name])
         inventory = "Section inventory. [EMPTY SECTION] is metadata, not document text.\n\n" + "\n\n".join(
@@ -385,8 +445,8 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             components: The one component to edit.
 
         Returns:
-            Region choice (the ``whole_document`` region at document scope),
-            sampling record with the bounded direction menu, and the sampled
+            Region choice (the named sections joined by ``+`` at named-sections
+            scope), sampling record with the bounded direction menu, and the sampled
             direction, or ``None`` when its entry has no reasoning
             text (``direction_missing`` records this).
 
@@ -400,7 +460,10 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             raise ValueError("Free-form directions require one fixed component per edit.")
         name = components[0]
         template, view, traces = self._controller_context(candidate, reflective_dataset, name)
-        selector = self.selector_cls(
+        selector_cls = self.selector_cls
+        if template.is_verbatim and self.verbatim_selector_cls is not None:
+            selector_cls = self.verbatim_selector_cls
+        selector = selector_cls(
             direction_slots(self.k),
             self.controller_lm,
             k=self.k,
@@ -419,8 +482,16 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
         entry = next(item for item in selector.menu if item.id == slot.menu_id)
         direction = history["sampled_reasonings"][0] or None
         sampling = _controller_sampling_record(history)
-        if self.scope == DOCUMENT_SCOPE:
-            section = WHOLE_DOCUMENT_REGION
+        if self.scope == NAMED_SECTIONS_SCOPE:
+            if template.is_verbatim:
+                # A verbatim component has one section, so no name or RNG draw selects it.
+                chosen, unknown, section_fallback = list(template.sections), [], False
+            else:
+                chosen, unknown, section_fallback = resolve_sections(template, entry.section, self.rng)
+            section = MULTI_SECTION_JOINER.join(chosen)
+            sampling.update(
+                {"chosen_sections": chosen, "unknown_sections": unknown, "section_fallback": section_fallback}
+            )
         else:
             section, section_fallback = resolve_section(template, entry.section, self.rng)
             sampling.update({"chosen_section": section, "section_fallback": section_fallback})
@@ -489,21 +560,72 @@ def _append_to_prompt(prompt: Any, suffix: str) -> Any:
     return [*prompt, {"role": "user", "content": suffix}]
 
 
-class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
-    """Free-form directions with no action space and a whole-document rewrite.
+def _splice_sections(
+    template: DocumentTemplate, parent: str, rewritten: str, sections: Sequence[str]
+) -> tuple[str, str | None]:
+    """Copy the named sections of a rewrite into the parent text.
 
-    The Controller writes ``k`` directions with no section, and the inherited
-    tail draw picks one. The edit is one vanilla GEPA instruction-proposal call
-    with the drawn direction appended; it returns the full new component text.
-    It uses the bound vanilla reflection template, so the benchmark renders the
-    same prompt as the ``vanilla`` arm. There is no section scope, no ReAct
-    editor and no branch history.
+    A named section that the rewrite leaves empty, omits, or changes only in
+    surrounding whitespace keeps the parent's body. A verbatim component takes
+    an empty rewrite. Every section that is not named keeps the parent's body.
+
+    Args:
+        template: Template of the edited component.
+        parent: Parent component text.
+        rewritten: Full text that the rewrite call returned.
+        sections: Template sections that the rewrite may change.
+
+    Returns:
+        The spliced text and ``None``, or the parent text and the reason the
+        edit is dropped.
+    """
+    try:
+        parent_bodies = template.parse(parent)
+        new_bodies = template.parse(rewritten)
+    except MalformedDocumentError as exc:
+        return parent, f"The rewrite does not match the document sections: {exc}"
+    bodies = dict(parent_bodies)
+    for section in sections:
+        new_body = new_bodies[section]
+        # A verbatim component accepts an empty rewrite, as main does.
+        if (new_body.strip() or template.is_verbatim) and new_body.strip() != parent_bodies[section].strip():
+            bodies[section] = new_body
+    if all(bodies[section] == parent_bodies[section] for section in sections):
+        if template.is_verbatim:
+            return parent, "The rewrite returned the parent text unchanged."
+        return parent, "The rewrite left the named sections unchanged."
+    return template.render(bodies), None
+
+
+class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
+    """Free-form directions with no edit actions and a named-section rewrite.
+
+    The Controller writes ``k`` directions that each name one or more sections,
+    and the inherited tail draw picks one. The edit is one vanilla GEPA
+    instruction-proposal call with the drawn direction and its sections
+    appended. Only the named sections of the returned text replace the parent's
+    sections; every other section keeps the parent's text. It uses the bound
+    vanilla reflection template, so the benchmark renders the same prompt as
+    the ``vanilla`` arm. There is no ReAct editor and no branch history.
     """
 
     controller_factorization = "free_direction_rewrite"
-    scope = DOCUMENT_SCOPE
+    scope = NAMED_SECTIONS_SCOPE
     selector_cls = FreeDirectionRewriteSelector
+    verbatim_selector_cls = VerbatimRewriteSelector
     controller_prompt = FREE_DIRECTION_REWRITE_PROMPT
+
+    def controller_policy(self) -> dict[str, Any]:
+        """Return the inherited policy, with a hash over both rewrite Controller prompts.
+
+        Returns:
+            Factorization, policy version, menu source and prompt hash.
+        """
+        policy = super().controller_policy()
+        policy["prompt_sha256"] = prompt_sha256(
+            self.controller_prompt, VERBATIM_REWRITE_PROMPT, DIRECTION_FEEDBACK_GUIDANCE
+        )
+        return policy
 
     def _reflect_operated(
         self,
@@ -515,7 +637,7 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
         selected: tuple[ControllerChoice, dict[str, Any], str | None] | None = None,
         require_edit: bool = False,
     ) -> tuple[ReflectionProposal, ThreeRoleReflectionLM]:
-        """Draw one direction and rewrite the whole component, per component.
+        """Draw one direction and rewrite its named sections, per component.
 
         Args:
             candidate: Parent candidate.
@@ -532,7 +654,7 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
             NotImplementedError: A recovery planner passed ``selected`` or ``require_edit``.
         """
         if selected is not None or require_edit:
-            raise NotImplementedError("The whole-document rewrite has no recovery planner.")
+            raise NotImplementedError("The named-section rewrite has no recovery planner.")
         proposal = ReflectionProposal(new_texts={}, prompts={}, raw_lm_outputs={}, metadata={})
         records: list[dict[str, Any]] = []
         controller_failures: list[dict[str, str]] = []
@@ -559,23 +681,25 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
                     "prompt_template": self._component_template(name),
                 }
             )
-            if direction is not None:
-                prompt = _append_to_prompt(prompt, REWRITE_DIRECTION_SUFFIX.format(direction=direction))
+            chosen = sampling["chosen_sections"]
+            template = self.templates[self._component_kind(name)]
+            if template.is_verbatim:
+                if direction is not None:
+                    prompt = _append_to_prompt(prompt, VERBATIM_REWRITE_DIRECTION_SUFFIX.format(direction=direction))
+            else:
+                prompt = _append_to_prompt(
+                    prompt,
+                    REWRITE_DIRECTION_SUFFIX.format(
+                        direction=direction or "(no direction text)",
+                        sections="\n".join(f"- {section}" for section in chosen),
+                    ),
+                )
             self.text_limits.check_prompt(prompt)
             raw_output = self.base_lm(prompt)
-            new_text = InstructionProposalSignature.output_extractor(raw_output)["new_instruction"]
-            dropped_reason = None
-            if new_text.strip() == candidate[name].strip():
-                dropped_reason = "The rewrite returned the parent text unchanged."
-            elif self.max_chars is not None and len(new_text) > self.max_chars:
-                dropped_reason = (
-                    f"Rewritten component is {len(new_text)} characters, exceeding max_chars={self.max_chars}."
-                )
-            else:
-                try:
-                    self.text_limits.check_candidate({**candidate, **proposal.new_texts, name: new_text})
-                except TextLimitError as exc:
-                    dropped_reason = str(exc)
+            rewritten = InstructionProposalSignature.output_extractor(raw_output)["new_instruction"]
+            new_text, dropped_reason = _splice_sections(template, candidate[name], rewritten, chosen)
+            if dropped_reason is None:
+                dropped_reason = self._limit_reason(candidate, proposal.new_texts, name, new_text)
             records.append(
                 {
                     "backend": self.proposer_backend,
@@ -584,7 +708,7 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
                     "edit_target": action.edit_target.label,
                     "action_choice": action.menu_id,
                     "action_operator": None,
-                    "action_target_section": None,
+                    "action_target_section": action.edit_target.section,
                     "preferred_edit_tool": None,
                     "semantic_action": None,
                     "steering_message": "",
@@ -596,7 +720,7 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
                     "executed_edit": [],
                     "dropped_reason": dropped_reason,
                     "attempt_status": "dropped" if dropped_reason else "completed",
-                    "tracking_id": f"edit:{WHOLE_DOCUMENT_REGION}",
+                    "tracking_id": f"edit:{action.edit_target.section}",
                     "branch_history_length": 0,
                     "react_iterations": 1,
                     "react_tool_calls": 0,
@@ -636,6 +760,28 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
             proposal.metadata["length_capped_dropped"] = dropped
         return proposal, self
 
+    def _limit_reason(
+        self, candidate: Mapping[str, str], new_texts: Mapping[str, str], name: str, new_text: str
+    ) -> str | None:
+        """Return why a spliced component breaks a length limit, or ``None``.
+
+        Args:
+            candidate: Parent candidate.
+            new_texts: Components already rewritten in this proposal.
+            name: Component being rewritten.
+            new_text: Spliced component text.
+
+        Returns:
+            The drop reason, or ``None`` when every limit holds.
+        """
+        if self.max_chars is not None and len(new_text) > self.max_chars:
+            return f"Rewritten component is {len(new_text)} characters, exceeding max_chars={self.max_chars}."
+        try:
+            self.text_limits.check_candidate({**candidate, **new_texts, name: new_text})
+        except TextLimitError as exc:
+            return str(exc)
+        return None
+
     def _component_template(self, name: str) -> str | None:
         """Return the bound vanilla reflection template for one component.
 
@@ -650,7 +796,7 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
         return self.reflection_prompt_template
 
     def run_contract(self, candidate: Mapping[str, str]) -> dict[str, Any]:
-        """Return the free-direction contract with the one-call rewrite editor.
+        """Return the free-direction contract with the one-call named-section rewrite.
 
         Args:
             candidate: Seed component mapping.
@@ -664,7 +810,9 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
         contract["react_execution"] = {
             **REWRITE_EXECUTION_CONTRACT,
             "prompt_sha256": prompt_sha256(
-                InstructionProposalSignature.default_prompt_template, REWRITE_DIRECTION_SUFFIX
+                InstructionProposalSignature.default_prompt_template,
+                REWRITE_DIRECTION_SUFFIX,
+                VERBATIM_REWRITE_DIRECTION_SUFFIX,
             ),
         }
         return contract

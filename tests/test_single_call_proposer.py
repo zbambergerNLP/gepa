@@ -1,11 +1,13 @@
 """Verify atomic single-response editing without semantic correction requests."""
 
 import json
+import re
 from unittest.mock import Mock
 
 import pytest
 
 from gepa.lm import LM, NativeToolCall, ToolCompletion
+from gepa.proposer.reflective_mutation.react_v2_proposer import MULTI_SECTION_EMPTY_FILL, MULTI_SECTION_WORDING
 from gepa.proposer.reflective_mutation.single_call_proposer import SingleCallProposer
 from gepa.strategies.document_template import TEMPLATES, EditTarget
 from gepa.strategies.edit_tools import EDIT_TOOL_SETS, EditTool
@@ -90,3 +92,74 @@ def test_text_protocol_also_completes_without_a_finish_turn():
     result = editor.propose("alpha", EditTarget("sys", "Rules"), EditTool.REPLACE_TEXT, None, "", "", [], None)
     assert result.changed and result.new_text == "beta"
     assert lm.call_count == 1
+
+
+def test_multi_section_limit_counts_only_body_text():
+    """Count section bodies, not headers, against max_chars for a multi-section region."""
+    template = TEMPLATES["system_prompt"]
+    first, second = list(template.sections)[:2]
+    region = f"## {first}\nalpha\n\n## {second}\nbeta\n"
+    lm = Mock(spec=LM)
+    lm.complete_with_tools.return_value = ToolCompletion(
+        "", (native(EditTool.REPLACE_TEXT, target="alpha", text="gamma"),)
+    )
+    editor = SingleCallProposer(lm, template, EDIT_TOOL_SETS["broad"])
+    target = EditTarget("sys", f"{first}+{second}")
+    result = editor.propose(region, target, EditTool.REPLACE_TEXT, "Revise", "", "", [], len("gammabeta"))
+    assert result.changed and result.new_text == region.replace("alpha", "gamma")
+
+
+def test_multi_section_action_constraints_use_plural_wording():
+    """Pluralize the shared action constraints in a multi-section required-edit prompt."""
+    template = TEMPLATES["system_prompt"]
+    first, second = list(template.sections)[:2]
+    region = f"## {first}\nalpha\n\n## {second}\nbeta\n"
+    lm = Mock(spec=LM)
+    lm.complete_with_tools.return_value = ToolCompletion(
+        "", (native(EditTool.REPLACE_TEXT, target="alpha", text="gamma"),)
+    )
+    editor = SingleCallProposer(lm, template, EDIT_TOOL_SETS["broad"])
+    target = EditTarget("sys", f"{first}+{second}")
+    editor.propose(region, target, EditTool.REPLACE_TEXT, "Revise", "", "", [], None, require_edit=True)
+    system = lm.complete_with_tools.call_args.args[0][0]["content"]
+    assert "Both target and anchor must occur inside the selected sections." in system
+    assert all(re.search(re.escape(old) + r"\b", system) is None for old, _ in MULTI_SECTION_WORDING)
+
+
+def test_multi_section_limit_error_names_body_characters():
+    """Name the body character count when a multi-section edit exceeds max_chars."""
+    template = TEMPLATES["system_prompt"]
+    first, second = list(template.sections)[:2]
+    region = f"## {first}\nalpha\n\n## {second}\nbeta\n"
+    lm = Mock(spec=LM)
+    lm.complete_with_tools.return_value = ToolCompletion(
+        "", (native(EditTool.REPLACE_TEXT, target="alpha", text="gamma"),)
+    )
+    editor = SingleCallProposer(lm, template, EDIT_TOOL_SETS["broad"])
+    target = EditTarget("sys", f"{first}+{second}")
+    result = editor.propose(region, target, EditTool.REPLACE_TEXT, "Revise", "", "", [], len("gammabeta") - 1)
+    assert not result.changed
+    assert "Edited sections hold 9 body characters, exceeding max_chars=8." in str(result.dropped_reason)
+
+
+def test_multi_section_prompt_uses_plural_wording():
+    """Describe a multi-section region in plural words and region task keys."""
+    template = TEMPLATES["system_prompt"]
+    first, second = list(template.sections)[:2]
+    region = f"## {first}\nalpha\n\n## {second}\nbeta\n"
+    lm = Mock(spec=LM)
+    lm.complete_with_tools.return_value = ToolCompletion(
+        "", (native(EditTool.REPLACE_TEXT, target="alpha", text="gamma"),)
+    )
+    editor = SingleCallProposer(lm, template, EDIT_TOOL_SETS["broad"])
+    editor.propose(region, EditTarget("sys", f"{first}+{second}"), None, "Revise", "", "", [], None)
+    system, task = (message["content"] for message in lm.complete_with_tools.call_args.args[0])
+    assert all(re.search(re.escape(old) + r"\b", system) is None for old, _ in MULTI_SECTION_WORDING)
+    assert "Decode the JSON region string" in system
+    assert json.loads(task)["sections_region"] == region
+    assert json.loads(task)["sections_body_characters"] == len("alpha") + len("beta")
+    descriptions = {
+        tool["function"]["name"]: tool["function"]["description"] for tool in lm.complete_with_tools.call_args.args[1]
+    }
+    assert MULTI_SECTION_EMPTY_FILL in descriptions[EditTool.INSERT_TEXT.value]
+    assert "section_body" not in json.loads(task)

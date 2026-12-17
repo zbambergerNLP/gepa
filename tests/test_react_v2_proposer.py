@@ -4,6 +4,7 @@
 """Tests for the ReAct V2 text-tool loop and explicit completion."""
 
 import json
+import re
 from copy import deepcopy
 from typing import Any
 
@@ -11,6 +12,8 @@ import pytest
 
 from gepa.lm import NativeToolCall, ToolCompletion
 from gepa.proposer.reflective_mutation.react_v2_proposer import (
+    MULTI_SECTION_EMPTY_FILL,
+    MULTI_SECTION_WORDING,
     ReActV2Proposer,
     ReActV2ProtocolError,
     parse_tool_call,
@@ -1037,7 +1040,11 @@ def test_insert_into_an_empty_section_returns_only_the_selected_body(native: boo
             [
                 ToolCompletion(
                     "",
-                    (NativeToolCall("insert", "INSERT_TEXT", json.dumps({"anchor": "", "where": "after", "text": "helper"})),),
+                    (
+                        NativeToolCall(
+                            "insert", "INSERT_TEXT", json.dumps({"anchor": "", "where": "after", "text": "helper"})
+                        ),
+                    ),
                 ),
                 ToolCompletion("<finish>Done.</finish>", ()),
             ]
@@ -1087,12 +1094,21 @@ def test_finish_without_a_change_drops_the_proposal() -> None:
 
 def test_empty_section_error_restates_only_the_editable_body() -> None:
     """Recover when an empty-section MOVE mistakenly targets feedback text."""
-    lm = NativeScriptedLM([
-        ToolCompletion(content="", tool_calls=[NativeToolCall(
-            id="move", name="MOVE_TEXT", arguments={"target": "feedback text", "anchor": "trace text", "where": "after"}
-        )]),
-        ToolCompletion(content="<finish>The selected body is empty, so nothing can move.</finish>", tool_calls=[]),
-    ])
+    lm = NativeScriptedLM(
+        [
+            ToolCompletion(
+                content="",
+                tool_calls=[
+                    NativeToolCall(
+                        id="move",
+                        name="MOVE_TEXT",
+                        arguments={"target": "feedback text", "anchor": "trace text", "where": "after"},
+                    )
+                ],
+            ),
+            ToolCompletion(content="<finish>The selected body is empty, so nothing can move.</finish>", tool_calls=[]),
+        ]
+    )
     result = run(lm, component_text=TEMPLATE.render({"Rules": ""}), preferred_tool=EditTool.MOVE_TEXT)
     assert not result.changed and result.new_text == ""
     assert [step.action for step in result.steps] == ["INVALID", "FINISH"]
@@ -1210,6 +1226,154 @@ def test_max_chars_violation_is_returned_as_an_error_observation() -> None:
     assert result.changed is False
     assert result.new_text == RULES_TEXT
     assert "exceeding max_chars" in result.steps[0].observation
+
+
+def run_two_sections(replies: list[str], max_chars: int | None):
+    """Run one ReAct V2 session on the Role and Rules sections together."""
+    proposer = ReActV2Proposer(ScriptedLM(replies), TEMPLATE, EDIT_TOOL_SETS["broad"], max_iterations=2)
+    region = TEMPLATE.region_text(PROMPT, ("Role", "Rules"))
+    target = EditTarget("sys", "Role+Rules")
+    result = proposer.propose(region, target, None, None, "The answer was vague.", "Input: q\nOutput: a", [], max_chars)
+    return region, result
+
+
+def test_multi_section_max_chars_counts_only_body_text() -> None:
+    """Count section bodies, not headers, against max_chars for several sections."""
+    body_chars = len("helper") + len(RULES_TEXT)
+    region, result = run_two_sections(
+        [tool_call(EditTool.REPLACE_TEXT, target="helper", text="helpers"), "<finish>Done.</finish>"],
+        body_chars + 1,
+    )
+    assert result.changed and result.new_text == region.replace("helper", "helpers", 1)
+    assert "The selected sections are unchanged" not in result.steps[0].observation
+
+
+def test_multi_section_max_chars_violation_uses_plural_text() -> None:
+    """Name the body characters of several sections when they exceed max_chars."""
+    body_chars = len("helper") + len(RULES_TEXT)
+    region, result = run_two_sections(
+        [tool_call(EditTool.REPLACE_TEXT, target="helper", text="helpers"), "<finish>Done.</finish>"],
+        body_chars,
+    )
+    assert result.changed is False and result.new_text == region
+    assert f"Edited sections hold {body_chars + 1} body characters, exceeding max_chars={body_chars}." in (
+        result.steps[0].observation
+    )
+    assert "The selected sections are unchanged." in result.steps[0].observation
+    assert "Latest selected sections region (" in result.steps[0].observation
+
+
+@pytest.mark.parametrize("basis", ["broad", "minimal"])
+def test_multi_section_prompt_uses_plural_wording(basis: str) -> None:
+    """Describe several selected sections in plural words; keep one section's prompt singular."""
+    proposer = ReActV2Proposer(ScriptedLM([]), TEMPLATE, EDIT_TOOL_SETS[basis])
+    singular = proposer._initial_messages(
+        RULES_TEXT, RULES, EditTool.REPLACE_TEXT, None, "", "", [], native_tools=False
+    )[0]["content"]
+    region = TEMPLATE.region_text(PROMPT, ("Role", "Rules"))
+    target = EditTarget("sys", "Role+Rules")
+    plural = proposer._initial_messages(region, target, EditTool.REPLACE_TEXT, None, "", "", [], native_tools=False)[0][
+        "content"
+    ]
+    replaced = [old for old, _ in MULTI_SECTION_WORDING if old in singular]
+    assert replaced
+    for old, new in MULTI_SECTION_WORDING:
+        assert re.search(re.escape(old) + r"\b", plural) is None
+        if old in singular:
+            assert new in plural
+
+
+def test_multi_section_counts_show_body_characters() -> None:
+    """Show the body character count that max_chars checks for several sections."""
+    _, result = run_two_sections(
+        [tool_call(EditTool.REPLACE_TEXT, target="helper", text="helpers"), "<finish>Done.</finish>"], None
+    )
+    assert f"({len('helpers') + len(RULES_TEXT)} body characters; JSON string)" in result.steps[0].observation
+
+
+def test_multi_section_empty_sections_refuse_targeted_action() -> None:
+    """Refuse a target-needing action when every selected section body is empty."""
+    proposer = ReActV2Proposer(ScriptedLM([]), TEMPLATE, EDIT_TOOL_SETS["broad"])
+    region = TEMPLATE.region_text(TEMPLATE.render({}), ("Role", "Rules"))
+    system = proposer._initial_messages(
+        region, EditTarget("sys", "Role+Rules"), EditTool.REPLACE_TEXT, None, "", "", [], native_tools=False
+    )[0]["content"]
+    assert "The selected sections are empty." in system
+
+
+def test_multi_section_header_anchor_fills_empty_section() -> None:
+    """Fill an empty selected section by anchoring on its header, as the prompt instructs."""
+    document = TEMPLATE.render({"Rules": RULES_TEXT})
+    region = TEMPLATE.region_text(document, ("Role", "Rules"))
+    lm = ScriptedLM(
+        [
+            tool_call(EditTool.INSERT_TEXT, anchor="## Role", where="after", text="\nhelper"),
+            "<finish>Done.</finish>",
+        ]
+    )
+    proposer = ReActV2Proposer(lm, TEMPLATE, EDIT_TOOL_SETS["broad"], max_iterations=2)
+    result = proposer.propose(region, EditTarget("sys", "Role+Rules"), None, None, "", "", [], None)
+    assert MULTI_SECTION_EMPTY_FILL in lm.calls[0][0]["content"]
+    edited = TEMPLATE.parse(TEMPLATE.replace_region(document, ("Role", "Rules"), result.new_text))
+    assert edited["Role"] == "helper" and edited["Rules"] == RULES_TEXT
+
+
+def test_multi_section_header_anchor_skips_nested_heading_text() -> None:
+    """Match a selected header line, not the same text inside a nested body heading."""
+    document = TEMPLATE.render({"Role": "helper\n### Rules of thumb\n- x"})
+    region = TEMPLATE.region_text(document, ("Role", "Rules"))
+    lm = ScriptedLM(
+        [
+            tool_call(EditTool.INSERT_TEXT, anchor="## Rules", where="after", text="\n- new rule"),
+            "<finish>Done.</finish>",
+        ]
+    )
+    proposer = ReActV2Proposer(lm, TEMPLATE, EDIT_TOOL_SETS["broad"], max_iterations=2)
+    result = proposer.propose(region, EditTarget("sys", "Role+Rules"), None, None, "", "", [], None)
+    edited = TEMPLATE.parse(TEMPLATE.replace_region(document, ("Role", "Rules"), result.new_text))
+    assert edited["Role"] == "helper\n### Rules of thumb\n- x" and edited["Rules"] == "- new rule"
+
+
+def test_multi_section_move_lowering_to_header_anchor_skips_nested_heading_text() -> None:
+    """Resolve a MOVE_TEXT lowering's header anchor the same way as its INSERT_TEXT half."""
+    document = TEMPLATE.render({"Role": "You help.\n### Rules of thumb\n- x", "Rules": "Be brief."})
+    region = TEMPLATE.region_text(document, ("Role", "Rules"))
+    calls = [
+        (EditTool.DELETE_TEXT, {"target": "\n- x"}),
+        (EditTool.INSERT_TEXT, {"anchor": "## Rules", "where": "after", "text": "\n- x"}),
+    ]
+    lm = NativeScriptedLM(
+        [
+            ToolCompletion("", (NativeToolCall(f"call-{index}", tool.value, json.dumps(fields)),))
+            for index, (tool, fields) in enumerate(calls)
+        ]
+        + [ToolCompletion("<finish>Done.</finish>", ())]
+    )
+    proposer = ReActV2Proposer(lm, TEMPLATE, EDIT_TOOL_SETS["minimal"], max_iterations=3)
+    result = proposer.propose(region, EditTarget("sys", "Role+Rules"), EditTool.MOVE_TEXT, None, "", "", [], None)
+    edited = TEMPLATE.parse(TEMPLATE.replace_region(document, ("Role", "Rules"), result.new_text))
+    assert result.changed, [step.observation for step in result.steps]
+    assert edited["Role"] == "You help.\n### Rules of thumb" and edited["Rules"] == "- x\nBe brief."
+
+
+def test_multi_section_move_to_header_anchor_skips_nested_heading_text() -> None:
+    """Move text under a selected header line, not into a nested body heading with the same text."""
+    document = TEMPLATE.render({"Role": "You help.\n### Rules of thumb\n- x", "Rules": "Be brief."})
+    region = TEMPLATE.region_text(document, ("Role", "Rules"))
+    proposer = ReActV2Proposer(ScriptedLM([]), TEMPLATE, EDIT_TOOL_SETS["broad"])
+    args = MoveTextArgs(target="\n- x", anchor="## Rules", where="after")
+    new_region, executed = proposer._apply_to_region(region, EditTarget("sys", "Role+Rules"), args)
+    edited = TEMPLATE.parse(TEMPLATE.replace_region(document, ("Role", "Rules"), new_region))
+    assert edited["Role"] == "You help.\n### Rules of thumb" and edited["Rules"] == "- x\nBe brief."
+    assert executed[-1] == "INSERT (moved) '\\n- x' after '## Rules'"
+
+
+def test_multi_section_error_observation_uses_plural_pronoun() -> None:
+    """Refer to several selected sections as "their" text after a failed call."""
+    _, result = run_two_sections(
+        [tool_call(EditTool.REPLACE_TEXT, target="missing", text="x"), "<finish>Done.</finish>"], None
+    )
+    assert "Use only their exact text below" in result.steps[0].observation
 
 
 @pytest.mark.parametrize("tool", [EditTool.DELETE_TEXT, EditTool.REPLACE_TEXT, EditTool.MOVE_TEXT])

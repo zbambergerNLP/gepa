@@ -1235,12 +1235,11 @@ class ThreeRoleReflectionLM:
             text = candidate[name]
             feedback = summarize_feedback(reflective_dataset[name], self.text_limits.controller_feedback_chars)
             traces = _summarize_traces(reflective_dataset[name])
-            section_bodies = template.parse(text)
             preferred_edit_tool = action.edit_tool.value if action.edit_tool is not None else None
             semantic_action = action.semantic_action.name if action.semantic_action else None
 
             section = action.edit_target.section
-            region_text = section_bodies[section]
+            region_text = template.region_text(text, action.edit_target.sections)
             history = _branch_history(metadata, action.edit_target.label)
             steering_message = None
             if self.level >= SEMANTIC_REFLECTION_LEVEL:
@@ -1355,7 +1354,7 @@ class ThreeRoleReflectionLM:
 
             new_component = None
             if result.changed:
-                new_component = template.replace_section_body(text, section, result.new_text)
+                new_component = template.replace_region(text, action.edit_target.sections, result.new_text)
                 if require_edit and new_component == text:
                     result.changed = False
                     result.dropped_reason = "The batch produced no net change after canonical section rendering."

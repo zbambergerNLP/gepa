@@ -21,6 +21,11 @@ from typing import Any, ClassVar
 
 from gepa.proposer.reflective_mutation.base import LanguageModel
 
+# Joins the section names of an edit target that spans several sections.
+MULTI_SECTION_JOINER = "+"
+# Marks that join or separate section names in edit targets and Controller replies.
+RESERVED_SECTION_NAME_MARKS = (MULTI_SECTION_JOINER, ",", ";")
+
 # A section header line: exactly two hashes, so "###" sub-headers inside a body
 # do not count as sections.
 _HEADER_RE = re.compile(r"^## (.+?)[ \t]*$", re.MULTILINE)
@@ -47,11 +52,12 @@ Return only the restructured document, inside <document></document> tags.
 
 @dataclass(frozen=True)
 class EditTarget:
-    """One named section of a candidate component that an edit may modify.
+    """One or more named sections of a candidate component that an edit may modify.
 
     Attributes:
         component_name: Name of the candidate component the region belongs to.
-        section: Non-empty template section addressed by the edit.
+        section: Non-empty template section addressed by the edit, or several section names
+            joined by ``MULTI_SECTION_JOINER`` (for example ``"Role+Rules"``).
         label: Component-scoped section label used in menus and history.
 
     Raises:
@@ -74,6 +80,11 @@ class EditTarget:
         if not isinstance(self.section, str) or not self.section:
             raise ValueError("EditTarget requires a non-empty section name.")
         object.__setattr__(self, "label", f"{self.component_name}:{self.section}")
+
+    @property
+    def sections(self) -> tuple[str, ...]:
+        """Return the section names that the edit addresses, in order."""
+        return tuple(self.section.split(MULTI_SECTION_JOINER))
 
 
 class MalformedDocumentError(ValueError):
@@ -105,6 +116,16 @@ class DocumentTemplate:
     kind: str
     sections: dict[str, str]
     is_verbatim: ClassVar[bool] = False
+
+    def __post_init__(self) -> None:
+        """Reject section names that would break multi-section edit targets.
+
+        Raises:
+            ValueError: A section name contains ``+``, ``,`` or ``;``.
+        """
+        for name in self.sections:
+            if any(mark in name for mark in RESERVED_SECTION_NAME_MARKS):
+                raise ValueError(f"Section name {name!r} must not contain any of {RESERVED_SECTION_NAME_MARKS!r}.")
 
     def run_contract(self) -> dict[str, Any]:
         """Identify the document representation used by a resumable optimizer."""
@@ -217,6 +238,74 @@ class DocumentTemplate:
         """
         blocks = [f"## {section}\n{body}\n" for section in self.sections if (body := bodies.get(section, "").strip())]
         return "\n".join(blocks)
+
+    def region_text(self, text: str, sections: tuple[str, ...]) -> str:
+        """Return the editable region of one or more sections.
+
+        Args:
+            text: Current structured document.
+            sections: Sections of the region, in template order.
+
+        Returns:
+            The section body for one section. For several sections, each
+            section under its ``## <Section>`` header, empty sections included.
+
+        Raises:
+            KeyError: A section is not part of this template.
+            MalformedDocumentError: ``text`` does not conform to the template.
+        """
+        bodies = self.parse(text)
+        if len(sections) == 1:
+            return bodies[sections[0]]
+        return "\n".join(f"## {section}\n{bodies[section]}\n" for section in sections)
+
+    def replace_region(self, text: str, sections: tuple[str, ...], region: str) -> str:
+        """Replace the region of one or more sections and render the document.
+
+        Args:
+            text: Current structured document.
+            sections: Sections of the region, in template order.
+            region: New region text in the format of :meth:`region_text`.
+
+        Returns:
+            The updated canonical document. Sections outside the region keep
+            their bodies.
+
+        Raises:
+            KeyError: A section is not part of this template.
+            MalformedDocumentError: ``text`` does not conform to the template,
+                or the headers of ``region`` are not exactly ``sections`` in order.
+        """
+        if len(sections) == 1:
+            return self.replace_section_body(text, sections[0], region)
+        headers = [match.group(1) for match in _HEADER_RE.finditer(region)]
+        if headers != list(sections):
+            raise MalformedDocumentError(
+                f"The region must keep exactly the headers {list(sections)} in order, found {headers}."
+            )
+        region_template = DocumentTemplate(self.kind, {section: self.sections[section] for section in sections})
+        bodies = self.parse(text)
+        bodies.update(region_template.parse(region))
+        return self.render(bodies)
+
+    def region_body_chars(self, sections: tuple[str, ...], region: str) -> int:
+        """Count the body characters of a region, without its ``## `` headers.
+
+        Args:
+            sections: Sections of the region, in template order.
+            region: Region text in the format of :meth:`region_text`.
+
+        Returns:
+            The region length for one section, or the summed body lengths for
+            several sections.
+
+        Raises:
+            MalformedDocumentError: ``region`` does not parse into ``sections``.
+        """
+        if len(sections) == 1:
+            return len(region)
+        region_template = DocumentTemplate(self.kind, {section: self.sections[section] for section in sections})
+        return sum(len(body) for body in region_template.parse(region).values())
 
     def replace_section_body(self, text: str, section: str, body: str) -> str:
         """Replace one body and render the document in canonical sparse form.

@@ -48,6 +48,9 @@ DEEPINFRA_OPENAI_BASE = "https://api.deepinfra.com/v1/openai"
 OPENHANDS_AGENT_ENV = {
     DEEPSEEK_V4_1_FLASH_1214_MODEL: {"LLM_BASE_URL": DEEPINFRA_OPENAI_BASE, "LLM_REASONING_EFFORT": "high"}
 }
+# The levels BenchFlow passes to OpenHands. On DeepInfra, DeepSeek-V4.1-Flash-1214 ignores low and high
+# (about 5,000 reasoning tokens on one prompt at each); only none changes it, and none turns thinking off.
+AGENT_REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh")
 RESTRICTED_WEB_MODELS_ENV = "BENCHFLOW_RESTRICTED_WEB_MODELS"
 AGENT_SAMPLING = "provider defaults: BenchFlow sends the agent no temperature, top_p, seed or max_tokens"
 
@@ -67,6 +70,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--parallel-jobs", type=int, default=4, help="Most BenchFlow jobs at the same time")
     parser.add_argument("--max-cost-usd", type=float, default=None, help="Budget for each BenchFlow job")
     parser.add_argument("--skills-budget-chars", type=int, default=8_000)
+    parser.add_argument(
+        "--agent-reasoning-effort",
+        choices=AGENT_REASONING_EFFORTS,
+        default="high",
+        help="LLM_REASONING_EFFORT for an OpenHands agent on a DeepInfra model; none turns thinking off",
+    )
 
 
 def split_tasks(task_ids: list[str]) -> dict[str, list[str]]:
@@ -89,7 +98,9 @@ def bench_model(model: str) -> str:
 
 def agent_env(args: argparse.Namespace, models: BenchmarkModels) -> dict[str, str]:
     """Return the environment variables that carry the agent's model settings."""
-    return dict(OPENHANDS_AGENT_ENV.get(models.solver_model, {})) if args.agent == "openhands" else {}
+    if args.agent != "openhands" or models.solver_model not in OPENHANDS_AGENT_ENV:
+        return {}
+    return {**OPENHANDS_AGENT_ENV[models.solver_model], "LLM_REASONING_EFFORT": args.agent_reasoning_effort}
 
 
 def allow_restricted_web_model(model: str) -> None:

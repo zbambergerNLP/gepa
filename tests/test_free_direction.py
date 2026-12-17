@@ -440,6 +440,14 @@ def test_verbatim_rewrite_names_no_sections() -> None:
     assert proposal.new_texts == {"sys": "Do the task well."}
 
 
+def test_verbatim_rewrite_without_direction_adds_no_suffix() -> None:
+    """Send the plain rewrite prompt when a verbatim rewrite has no direction text."""
+    lm = RewriteLM(rewrite_tail("Instructions").replace("Make the politeness rule warmer.", ""), "```\nNew.\n```")
+    reflection = build_rewrite(lm, templates={"system_prompt": VerbatimPromptTemplate()})
+    reflection.reflect({"sys": "Do the task.\n"}, SYS_REFLECTIVE_DATASET, ["sys"])
+    assert "Direction for this edit" not in lm.calls[1]  # type: ignore[operator]
+
+
 def test_verbatim_rewrite_that_only_strips_whitespace_is_dropped() -> None:
     """Drop a verbatim rewrite that differs from the parent only in outer whitespace."""
     proposal, _ = run_verbatim_rewrite("Do the task.\n", "Do the task.")

@@ -644,14 +644,17 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
             )
             chosen = sampling["chosen_sections"]
             template = self.templates[self._component_kind(name)]
-            suffix = VERBATIM_REWRITE_DIRECTION_SUFFIX if template.is_verbatim else REWRITE_DIRECTION_SUFFIX
-            prompt = _append_to_prompt(
-                prompt,
-                suffix.format(
-                    direction=direction or "(no direction text)",
-                    sections="\n".join(f"- {section}" for section in chosen),
-                ),
-            )
+            if template.is_verbatim:
+                if direction is not None:
+                    prompt = _append_to_prompt(prompt, VERBATIM_REWRITE_DIRECTION_SUFFIX.format(direction=direction))
+            else:
+                prompt = _append_to_prompt(
+                    prompt,
+                    REWRITE_DIRECTION_SUFFIX.format(
+                        direction=direction or "(no direction text)",
+                        sections="\n".join(f"- {section}" for section in chosen),
+                    ),
+                )
             self.text_limits.check_prompt(prompt)
             raw_output = self.base_lm(prompt)
             rewritten = InstructionProposalSignature.output_extractor(raw_output)["new_instruction"]

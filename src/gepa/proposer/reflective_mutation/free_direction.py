@@ -567,8 +567,7 @@ def _splice_sections(
 
     A named section that the rewrite leaves empty, omits, or changes only in
     surrounding whitespace keeps the parent's body. A verbatim component takes
-    an empty rewrite. Every section that is not
-    named keeps the parent's body.
+    an empty rewrite. Every section that is not named keeps the parent's body.
 
     Args:
         template: Template of the edited component.

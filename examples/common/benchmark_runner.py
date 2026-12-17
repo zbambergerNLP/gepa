@@ -10,6 +10,7 @@ import os
 import platform
 import random
 import statistics
+import sys
 import time
 from collections.abc import Callable
 from copy import deepcopy
@@ -515,10 +516,25 @@ def _starting_baseline(
     directory = root.parent / "benchmark-baselines" / definition.name / key
     directory.parent.mkdir(parents=True, exist_ok=True)
     with (directory.parent / f".{key}.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("Another process is evaluating this shared starting baseline.") from exc
+        # Wait for a matched run that evaluates the same baseline, then reuse its saved repetitions.
+        # Repeat the waiting message so that a stuck holder shows in the log.
+        started = last_message = None
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                now = time.monotonic()
+                started = now if started is None else started
+                if last_message is None or now - last_message >= 600:
+                    print(
+                        f"Waiting {int((now - started) / 60)} min for another run to finish "
+                        f"the shared starting baseline {key}.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_message = now
+                time.sleep(1)
         return evaluate_candidate(
             definition,
             definition.seed_candidate,

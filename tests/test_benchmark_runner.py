@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import importlib
 import json
+import threading
 from dataclasses import replace
 
 import httpx2
@@ -157,6 +158,58 @@ def test_shared_baseline_is_evaluated_once_across_run_directories(tmp_path):
     second = runner._starting_baseline(benchmark, tmp_path / "budget2", identity, 0)
     assert first == second
     assert len(benchmark.adapter.calls) == 1
+
+
+def test_shared_baseline_waits_for_a_matched_run_and_reuses_its_evidence(tmp_path, capsys):
+    benchmark = definition(tmp_path)
+    identity = {"model": "same", "data": "same"}
+    key = runner.digest({"identity": identity, "candidate": benchmark.seed_candidate, "seed": 0})
+    directory = tmp_path / "benchmark-baselines" / benchmark.name / key
+    directory.parent.mkdir(parents=True)
+    results = []
+    with (directory.parent / f".{key}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        waiter = threading.Thread(
+            target=lambda: results.append(runner._starting_baseline(benchmark, tmp_path / "budget2", identity, 0)),
+            daemon=True,
+        )
+        waiter.start()
+        waiter.join(0.3)
+        assert waiter.is_alive()
+        # The holder writes the evidence while the waiter is blocked.
+        expected = runner.evaluate_candidate(
+            benchmark,
+            benchmark.seed_candidate,
+            benchmark.testset,
+            directory,
+            identity,
+            split="test",
+            repetitions=benchmark.test_repetitions,
+            seed=0,
+        )
+    waiter.join(5)
+    assert not waiter.is_alive() and results == [expected]
+    assert len(benchmark.adapter.calls) == 1
+    assert "for another run to finish the shared starting baseline" in capsys.readouterr().err
+
+
+def test_shared_baseline_evaluates_only_the_repetitions_a_failed_run_did_not_save(tmp_path):
+    benchmark = replace(definition(tmp_path), test_repetitions=2)
+    identity = {"model": "same", "data": "same"}
+    evaluate = benchmark.adapter.evaluate
+
+    def fail_on_second_repetition(*args, **kwargs):
+        if benchmark.adapter.calls:
+            raise RuntimeError("holder died")
+        return evaluate(*args, **kwargs)
+
+    benchmark.adapter.evaluate = fail_on_second_repetition
+    with pytest.raises(RuntimeError, match="holder died"):
+        runner._starting_baseline(benchmark, tmp_path / "budget1", identity, 0)
+    assert len(benchmark.adapter.calls) == 1
+    benchmark.adapter.evaluate = evaluate
+    runner._starting_baseline(benchmark, tmp_path / "budget2", identity, 0)
+    assert len(benchmark.adapter.calls) == 2
 
 
 @pytest.mark.parametrize(

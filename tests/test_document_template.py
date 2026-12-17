@@ -464,3 +464,12 @@ def test_replace_region_rejects_a_missing_or_extra_header() -> None:
     for bad in (region.replace("## Rules\n", ""), region + "\n## Tone\ncold\n"):
         with pytest.raises(MalformedDocumentError, match="must keep exactly the headers"):
             template.replace_region(text, ("Role", "Rules"), bad)
+
+
+def test_region_body_chars_counts_bodies_without_headers() -> None:
+    """Count only section bodies when a region holds several sections."""
+    template = DocumentTemplate("prompt", {"Role": "who", "Rules": "how", "Tone": "voice"})
+    text = template.render({"Role": "helper", "Rules": "", "Tone": "warm"})
+    region = template.region_text(text, ("Role", "Rules"))
+    assert template.region_body_chars(("Role", "Rules"), region) == len("helper")
+    assert template.region_body_chars(("Role",), "helper") == len("helper")

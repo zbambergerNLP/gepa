@@ -287,6 +287,25 @@ class DocumentTemplate:
         bodies.update(region_template.parse(region))
         return self.render(bodies)
 
+    def region_body_chars(self, sections: tuple[str, ...], region: str) -> int:
+        """Count the body characters of a region, without its ``## `` headers.
+
+        Args:
+            sections: Sections of the region, in template order.
+            region: Region text in the format of :meth:`region_text`.
+
+        Returns:
+            The region length for one section, or the summed body lengths for
+            several sections.
+
+        Raises:
+            MalformedDocumentError: ``region`` does not parse into ``sections``.
+        """
+        if len(sections) == 1:
+            return len(region)
+        region_template = DocumentTemplate(self.kind, {section: self.sections[section] for section in sections})
+        return sum(len(body) for body in region_template.parse(region).values())
+
     def replace_section_body(self, text: str, section: str, body: str) -> str:
         """Replace one body and render the document in canonical sparse form.
 

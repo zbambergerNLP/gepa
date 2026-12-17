@@ -40,7 +40,12 @@ from gepa.strategies.action_space import (
     SelectableItemT,
     VerbalizedActionSelector,
 )
-from gepa.strategies.document_template import DocumentTemplate, EditTarget, MalformedDocumentError
+from gepa.strategies.document_template import (
+    MULTI_SECTION_JOINER,
+    DocumentTemplate,
+    EditTarget,
+    MalformedDocumentError,
+)
 from gepa.strategies.forest_constants import VERBALIZED_SELECTION
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.intervention import ControllerChoice
@@ -460,7 +465,7 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
         sampling = _controller_sampling_record(history)
         if self.scope == NAMED_SECTIONS_SCOPE:
             chosen, unknown, section_fallback = resolve_sections(template, entry.section, self.rng)
-            section = "+".join(chosen)
+            section = MULTI_SECTION_JOINER.join(chosen)
             sampling.update(
                 {"chosen_sections": chosen, "unknown_sections": unknown, "section_fallback": section_fallback}
             )

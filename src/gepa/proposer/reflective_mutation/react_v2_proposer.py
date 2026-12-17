@@ -661,6 +661,8 @@ class ReActV2Proposer:
             feedback=feedback_summary,
             traces=traces_text,
         )
+        if multi_section:
+            task = task.replace("## Current selected section body (", "## Current selected sections region (", 1)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
         validated_history = _validated_branch_history(branch_history)
         model = getattr(self.lm, "model", "")
@@ -843,6 +845,8 @@ class ReActV2Proposer:
             native_tools=use_native_tools,
             controller_direction=controller_direction,
         )
+        multi_section = len(edit_target.sections) > 1
+        region_noun = "sections" if multi_section else "section"
         current = region_text
         missing_target = region_text == "" and preferred_tool in (
             EditTool.DELETE_TEXT,
@@ -1029,17 +1033,21 @@ class ReActV2Proposer:
                     )
                 if new_region == current:
                     raise EditApplicationError(f"{tool.value} produced no text change.")
-                if max_chars is not None and len(new_region) > max_chars:
-                    raise EditApplicationError(
-                        f"Edited section is {len(new_region)} characters, exceeding max_chars={max_chars}."
-                    )
+                if max_chars is not None:
+                    body_chars = self.template.region_body_chars(edit_target.sections, new_region)
+                    if body_chars > max_chars:
+                        raise EditApplicationError(
+                            f"Edited {region_noun} {'hold' if multi_section else 'is'} {body_chars} characters, "
+                            f"exceeding max_chars={max_chars}."
+                        )
             except (ReActV2ProtocolError, EditApplicationError, MalformedDocumentError) as exc:
                 error = str(exc)
                 observation = (
-                    f"ERROR: {error}\nThe selected section is unchanged. "
+                    f"ERROR: {error}\nThe selected {region_noun} {'are' if multi_section else 'is'} unchanged. "
                     "Use only its exact text below, not feedback or traces. "
                     "Correct the call, or emit <finish> explaining why the selected action cannot apply.\n"
-                    f"Latest selected section body ({len(current)} characters; JSON string):\n"
+                    f"Latest selected {region_noun} {'region' if multi_section else 'body'} "
+                    f"({len(current)} characters; JSON string):\n"
                     f"{json.dumps(current, ensure_ascii=False)}"
                 )
                 steps.append(

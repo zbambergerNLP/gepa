@@ -9,7 +9,9 @@ those ideas; it also names the section that the edit should change. The ReAct
 editor gets the drawn idea as its instruction, in place of the one-shot edit
 pass. When pass 1 yields no ideas, the editor edits a uniformly drawn section
 without a direction. A non-fatal failure in pass 1 or pass 2 drops only that
-edit job. The matched control is ``react_v2 --reflection-level 1``.
+edit job. With a response journal, that failure is recorded at its slot, so a
+resumed iteration replays the same drop instead of calling the model again. The
+matched control is ``react_v2 --reflection-level 1``.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from gepa.proposer.reflective_mutation.counterfactual import (
     DEFAULT_COUNTERFACTUAL_ALTERNATIVES,
     EDIT_DIRECTION_SUFFIX,
     CounterfactualIdea,
+    _FailureJournaledLM,
     describe_failure,
     parse_counterfactual_ideas,
 )
@@ -86,6 +89,17 @@ class CounterfactualDirectionReflectionLM(FreeDirectionReflectionLM):
 
     menu_source = COUNTERFACTUAL_MENU_SOURCE
     controller_factorization = "counterfactual_idea_region"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Configure the inherited strategy and journal the failures of the Controller passes.
+
+        Raises:
+            ValueError: The level is not 1 or the Controller is not verbalized.
+        """
+        super().__init__(*args, **kwargs)
+        # Only pass 1 and pass 2 use this wrapper. ``controller_lm`` itself keeps its
+        # run identity, cost and journal cursor role.
+        self._journaled_controller_lm = _FailureJournaledLM(self.controller_lm)
 
     def _counterfactual_call(self, stage: str, call: Callable[[], _T]) -> _T:
         """Run one Controller pass so that a non-fatal failure drops only this job.
@@ -154,7 +168,7 @@ class CounterfactualDirectionReflectionLM(FreeDirectionReflectionLM):
             }
         )
         self.text_limits.check_prompt(prompt)
-        raw_output = self._counterfactual_call("pass 1", lambda: self.controller_lm(prompt))
+        raw_output = self._counterfactual_call("pass 1", lambda: self._journaled_controller_lm(prompt))
         ideas = parse_counterfactual_ideas(raw_output)
         pass_one = {
             "counterfactual_prompt": _bounded_history_text(prompt, limit),
@@ -184,7 +198,7 @@ class CounterfactualDirectionReflectionLM(FreeDirectionReflectionLM):
         k_effective = min(self.k, len(ideas))
         selector = CounterfactualSectionSelector(
             ideas,
-            self.controller_lm,
+            self._journaled_controller_lm,
             k=k_effective,
             tau=self.tau,
             rng=self.rng,

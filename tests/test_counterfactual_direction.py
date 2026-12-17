@@ -78,16 +78,15 @@ class ScriptedLM:
 
 
 def build(lm: ScriptedLM, **kwargs: Any) -> CounterfactualDirectionReflectionLM:
-    """Build a level-1 counterfactual strategy with three options and a one-fifth tail."""
+    """Build a level-1 counterfactual strategy with three options and, by default, a one-fifth tail."""
+    settings: dict[str, Any] = {"k": 3, "tau": 0.2, **kwargs}
     return CounterfactualDirectionReflectionLM(
         lm,
         level=1,
-        k=3,
-        tau=0.2,
         rng=random.Random(0),
         proposal_policy="independent",
         base_lm_run_identity={"test_lm": "ScriptedLM"},
-        **kwargs,
+        **settings,
     )
 
 
@@ -224,6 +223,46 @@ def test_one_idea_pool_scores_one_option() -> None:
     assert "Open with a greeting." in action["controller_direction"]
 
 
+ONE_IDEA = (
+    '<response><trace example="1"><decisive_step>Curt answer.</decisive_step>'
+    "<alternative><action>Greet first.</action><reflection>Open with a greeting.</reflection></alternative>"
+    "</trace></response>"
+)
+
+
+@pytest.mark.parametrize(
+    ("ideas", "reply", "k_effective"),
+    [
+        (IDEAS, PICK_TAIL, 3),
+        (ONE_IDEA, selection(("t1.a1", "Rules", 1.0)), 1),
+    ],
+)
+def test_default_tau_is_one_over_the_effective_k(ideas: str, reply: str, k_effective: int) -> None:
+    """Resolve the omitted tau to 1 / min(k, pool size), also for a one-idea pool."""
+    lm = ScriptedLM(ideas, reply, ["<finish>No edit.</finish>"])
+    _, action = record(lm, tau=None)
+    sampling = action["controller_sampling"]
+    assert sampling["k_effective"] == k_effective
+    assert sampling["tau"] == pytest.approx(1 / k_effective)
+    assert action["controller_direction"] is not None
+
+
+def test_default_tau_uses_k_when_the_pool_is_larger() -> None:
+    """Use 1 / k when k is smaller than the idea pool."""
+    lm = ScriptedLM(IDEAS, selection(("t1.a1", "Role", 0.6), ("t1.a2", "Rules", 0.4)), ["<finish>No edit.</finish>"])
+    _, action = record(lm, k=2, tau=None)
+    sampling = action["controller_sampling"]
+    assert sampling["k_effective"] == 2
+    assert sampling["tau"] == pytest.approx(0.5)
+    assert "Score 2 candidate" in lm.string_calls[1]
+
+
+def test_default_tau_is_recorded_as_none_in_the_run_contract() -> None:
+    """Keep the omitted tau as None in the run contract; each draw resolves it."""
+    controller = build(ScriptedLM("", "", []), tau=None).run_contract({"sys": PROMPT})["controller"]
+    assert controller["counterfactual"]["tau"] is None
+
+
 @pytest.mark.parametrize("stage", ["pass 1", "pass 2"])
 def test_non_fatal_pass_failure_drops_only_the_job(stage: str) -> None:
     """Record a failed pass in controller_failures and make no edit for that job."""
@@ -289,3 +328,77 @@ def test_condition_is_an_opt_in_level_one_forest_arm() -> None:
             parser.parse_args(["--condition", "react_v2_counterfactual", "--editor-mode", "single_call"]),
             "react_v2_counterfactual",
         )
+
+
+@pytest.mark.parametrize("stage", ["pass 1", "pass 2"])
+def test_journaled_pass_failure_replays_the_same_drop_on_resume(tmp_path: Any, stage: str) -> None:
+    """Record a failed pass at its journal slot so a resume replays the drop and the next job."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from gepa.lm import LM
+    from gepa.response_journal import response_journal_scope
+    from tests.test_three_role import TEMPLATES
+
+    failing = PROMPT
+    passing = TEMPLATES["system_prompt"].render({"Role": "guide", "Rules": "- be nice\n- be brief"})
+    marker = "counterfactual analysis of the failures" if stage == "pass 1" else "## Counterfactual reflections"
+    journal = tmp_path / "journal.sqlite3"
+    live_calls = {"n": 0}
+
+    def resp(content: str | None) -> Any:
+        message = SimpleNamespace(content=content, reasoning_content="", tool_calls=[])
+        choice = SimpleNamespace(message=message, finish_reason="stop")
+        return SimpleNamespace(choices=[choice], model="m", system_fingerprint="fp", usage=None)
+
+    def run(replay: bool) -> list[Any]:
+        def completion(**kwargs: Any) -> Any:
+            live_calls["n"] += 1
+            if replay:
+                raise AssertionError("a resumed run must not call the model")
+            messages = kwargs["messages"]
+            text = str(messages)
+            if len(messages) > 1:
+                return resp("<finish>No edit.</finish>")
+            if marker in text and "helper" in text:
+                return resp(None)
+            if "counterfactual analysis of the failures" in text:
+                return resp(IDEAS)
+            if "## Counterfactual reflections" in text:
+                return resp(PICK_TAIL)
+            return resp("<finish>No edit.</finish>")
+
+        lm = LM("test/reflection", response_journal_path=str(journal), response_journal_namespace="opt")
+        strategy = CounterfactualDirectionReflectionLM(
+            lm,
+            level=1,
+            k=3,
+            tau=0.2,
+            rng=random.Random(0),
+            proposal_policy="independent",
+            base_lm_run_identity={"test_lm": "LM"},
+        )
+        with (
+            patch("litellm.completion", side_effect=completion),
+            patch("litellm.completion_cost", return_value=0.0),
+            response_journal_scope("optimizer-iteration-1"),
+        ):
+            return [
+                strategy.reflect({"sys": document}, SYS_REFLECTIVE_DATASET, ["sys"])[0]
+                for document in (failing, passing)
+            ]
+
+    recorded = run(replay=False)
+    assert live_calls["n"] > 0
+    dropped, kept = recorded
+    assert dropped.new_texts == {}
+    [failure] = dropped.metadata["controller_failures"]
+    assert f"Counterfactual {stage} failed" in failure["error"]
+    assert kept.metadata["three_role_actions"][0]["action_choice"] == "t1.a3@Rules"
+
+    live_calls["n"] = 0
+    replayed = run(replay=True)
+    assert live_calls["n"] == 0
+    assert replayed[0].new_texts == {}
+    assert replayed[0].metadata["controller_failures"] == dropped.metadata["controller_failures"]
+    assert replayed[1].metadata["three_role_actions"] == kept.metadata["three_role_actions"]

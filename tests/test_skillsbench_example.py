@@ -159,6 +159,39 @@ def test_default_agent_and_proposer_use_deepseek_1214(harness):
     assert definition.runtime["agent_env"] == AGENT_ENV_1214
 
 
+def test_agent_reasoning_effort_reaches_openhands(harness):
+    build, bench = harness
+    definition = build("--agent-reasoning-effort", "none")
+    record = (definition.trainset + definition.valset + definition.testset)[0]
+    definition.adapter.evaluate([record], definition.seed_candidate)
+    assert "LLM_REASONING_EFFORT=none" in _value_after(bench.commands[0], "--agent-env")
+    assert definition.runtime["agent_env"] == {**AGENT_ENV_1214, "LLM_REASONING_EFFORT": "none"}
+
+
+def test_explicit_default_reasoning_effort_keeps_the_run_identity(harness):
+    build, _ = harness
+    assert build("--agent-reasoning-effort", "high").runtime["agent_env"] == AGENT_ENV_1214
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--agent", "oracle"),
+        ("--agent", "nop"),
+        ("--model", QWEN3_8_27B_MODEL, "--reflection-model", DEEPSEEK_V4_1_FLASH_MODEL),
+    ],
+)
+def test_agent_reasoning_effort_is_refused_where_it_would_not_be_sent(harness, extra):
+    build, _ = harness
+    with pytest.raises(ValueError, match="--agent-reasoning-effort applies only"):
+        build(*extra, "--agent-reasoning-effort", "none")
+
+
+def test_agent_reasoning_effort_rejects_unknown_levels():
+    with pytest.raises(SystemExit):
+        build_parser("skillsbench", skillsbench.add_arguments).parse_args(["--agent-reasoning-effort", "minimal"])
+
+
 def test_other_agent_models_get_no_agent_env(harness):
     build, bench = harness
     definition = build("--model", QWEN3_8_27B_MODEL, "--reflection-model", DEEPSEEK_V4_1_FLASH_MODEL)

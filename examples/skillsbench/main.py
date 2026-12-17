@@ -42,12 +42,15 @@ COMPONENT = "instruction"
 # BenchFlow's scripted agents: they run without a model and send no model requests.
 SCRIPTED_AGENTS = frozenset({"oracle", "nop"})
 DEEPINFRA_OPENAI_BASE = "https://api.deepinfra.com/v1/openai"
-# BenchFlow sends OpenHands only --model and --agent-env. OpenHands takes no ACP effort option, so the
-# reasoning effort goes through its own LLM_REASONING_EFFORT setting. BenchFlow has no deepinfra
-# provider and does not pass an inherited LLM_BASE_URL, so the DeepInfra base URL goes here too.
-OPENHANDS_AGENT_ENV = {
-    DEEPSEEK_V4_1_FLASH_1214_MODEL: {"LLM_BASE_URL": DEEPINFRA_OPENAI_BASE, "LLM_REASONING_EFFORT": "high"}
-}
+# BenchFlow sends OpenHands only --model and --agent-env. BenchFlow has no deepinfra provider and does
+# not pass an inherited LLM_BASE_URL, so the DeepInfra base URL goes here. agent_env() adds the effort.
+OPENHANDS_AGENT_ENV = {DEEPSEEK_V4_1_FLASH_1214_MODEL: {"LLM_BASE_URL": DEEPINFRA_OPENAI_BASE}}
+# OpenHands takes no ACP effort option, so the reasoning effort goes through its own LLM_REASONING_EFFORT
+# setting. These are the levels BenchFlow passes to OpenHands. One live call per level on one prompt
+# (December 16, 2026): DeepSeek-V4.1-Flash-1214 on DeepInfra gave about 5,000 reasoning tokens at low and at
+# high, and 0 at none. medium and xhigh were not measured.
+AGENT_REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh")
+DEFAULT_AGENT_REASONING_EFFORT = "high"
 RESTRICTED_WEB_MODELS_ENV = "BENCHFLOW_RESTRICTED_WEB_MODELS"
 AGENT_SAMPLING = "provider defaults: BenchFlow sends the agent no temperature, top_p, seed or max_tokens"
 
@@ -67,6 +70,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--parallel-jobs", type=int, default=4, help="Most BenchFlow jobs at the same time")
     parser.add_argument("--max-cost-usd", type=float, default=None, help="Budget for each BenchFlow job")
     parser.add_argument("--skills-budget-chars", type=int, default=8_000)
+    parser.add_argument(
+        "--agent-reasoning-effort",
+        choices=AGENT_REASONING_EFFORTS,
+        help=(
+            f"LLM_REASONING_EFFORT for an OpenHands agent on {DEEPSEEK_V4_1_FLASH_1214_MODEL} (default "
+            f"{DEFAULT_AGENT_REASONING_EFFORT}); none turns thinking off. Refused for any other agent or model"
+        ),
+    )
 
 
 def split_tasks(task_ids: list[str]) -> dict[str, list[str]]:
@@ -89,7 +100,15 @@ def bench_model(model: str) -> str:
 
 def agent_env(args: argparse.Namespace, models: BenchmarkModels) -> dict[str, str]:
     """Return the environment variables that carry the agent's model settings."""
-    return dict(OPENHANDS_AGENT_ENV.get(models.solver_model, {})) if args.agent == "openhands" else {}
+    if args.agent != "openhands" or models.solver_model not in OPENHANDS_AGENT_ENV:
+        if args.agent_reasoning_effort is not None:
+            raise ValueError(
+                "--agent-reasoning-effort applies only to --agent openhands with a model in "
+                f"{sorted(OPENHANDS_AGENT_ENV)}; this run would not send it"
+            )
+        return {}
+    effort = args.agent_reasoning_effort or DEFAULT_AGENT_REASONING_EFFORT
+    return {**OPENHANDS_AGENT_ENV[models.solver_model], "LLM_REASONING_EFFORT": effort}
 
 
 def allow_restricted_web_model(model: str) -> None:
@@ -177,7 +196,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
         raise ValueError("--parallel-jobs and --skills-budget-chars must be positive")
     check_deepinfra_agent(args, models)
     scripted = args.agent in SCRIPTED_AGENTS
-    env = {} if scripted else agent_env(args, models)
+    env = agent_env(args, models)
     deepinfra_agent = args.agent == "openhands" and models.solver_model.startswith("deepinfra/")
     restricted_web_model = bench_model(models.solver_model) if deepinfra_agent else None
     if restricted_web_model:

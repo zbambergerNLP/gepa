@@ -453,6 +453,12 @@ def test_section_names_reject_edit_target_marks(name: str) -> None:
         DocumentTemplate("prompt", {name: "text"})
 
 
+def test_section_names_reject_a_prefix_of_another_name() -> None:
+    """Reject a section name that starts with another one, so header anchors stay unique."""
+    with pytest.raises(ValueError, match="must not start with section name 'Role'"):
+        DocumentTemplate("prompt", {"Role Play": "Scene.", "Role": "Identity."})
+
+
 def test_replace_region_rejects_a_missing_or_extra_header() -> None:
     """Require the region to keep exactly the named headers in order."""
     template = DocumentTemplate("prompt", {"Role": "who", "Rules": "how", "Tone": "voice"})

@@ -1111,7 +1111,8 @@ class ReActV2Proposer:
                     body_chars = self.template.region_body_chars(edit_target.sections, new_region)
                     if body_chars > max_chars:
                         raise EditApplicationError(
-                            f"Edited {region_noun} {'hold' if multi_section else 'is'} {body_chars} characters, "
+                            f"Edited {region_noun} {'hold' if multi_section else 'is'} {body_chars}"
+                            f"{' body' if multi_section else ''} characters, "
                             f"exceeding max_chars={max_chars}."
                         )
             except (ReActV2ProtocolError, EditApplicationError, MalformedDocumentError) as exc:

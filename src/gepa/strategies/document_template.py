@@ -120,12 +120,20 @@ class DocumentTemplate:
     def __post_init__(self) -> None:
         """Reject section names that would break multi-section edit targets.
 
+        A name may not start with another section name, because the editor fills an empty
+        section by anchoring on its ``## <Section>`` header, and the anchor must match only
+        that header.
+
         Raises:
-            ValueError: A section name contains ``+``, ``,`` or ``;``.
+            ValueError: A section name contains ``+``, ``,`` or ``;``, or starts with another
+                section name.
         """
         for name in self.sections:
             if any(mark in name for mark in RESERVED_SECTION_NAME_MARKS):
                 raise ValueError(f"Section name {name!r} must not contain any of {RESERVED_SECTION_NAME_MARKS!r}.")
+            for other in self.sections:
+                if other != name and name.startswith(other):
+                    raise ValueError(f"Section name {name!r} must not start with section name {other!r}.")
 
     def run_contract(self) -> dict[str, Any]:
         """Identify the document representation used by a resumable optimizer."""

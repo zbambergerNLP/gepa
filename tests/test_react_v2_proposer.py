@@ -1256,7 +1256,7 @@ def test_multi_section_max_chars_violation_uses_plural_text() -> None:
         body_chars,
     )
     assert result.changed is False and result.new_text == region
-    assert f"Edited sections hold {body_chars + 1} characters, exceeding max_chars={body_chars}." in (
+    assert f"Edited sections hold {body_chars + 1} body characters, exceeding max_chars={body_chars}." in (
         result.steps[0].observation
     )
     assert "The selected sections are unchanged." in result.steps[0].observation

@@ -17,6 +17,10 @@ EXCLUDED_TASKS = {
         "its docker-compose.yaml sets network_mode, so BenchFlow cannot block the cloud metadata endpoints "
         "and refuses to start the sandbox"
     ),
+    "fix-build-google-auto": (
+        "the OpenHands install builds the caio wheel from source, and its Rust setup tries to write under "
+        "/dev/null/.cache, so the install fails before the agent starts"
+    ),
     "flink-query": "its Dockerfile downloads Flink 1.20.3 from dlcdn.apache.org, which returns 404",
     "glm-lake-mendota": (
         "its image is x86_64 only; on an arm64 host the OpenHands install needs a Rust build, which fails"

@@ -26,11 +26,13 @@ from gepa.proposer.reflective_mutation.free_direction import (
     FREE_DIRECTION_PROMPT,
     FREE_DIRECTION_REWRITE_PROMPT,
     REWRITE_DIRECTION_SUFFIX,
+    VERBATIM_REWRITE_DIRECTION_SUFFIX,
     FreeDirectionReflectionLM,
     FreeDirectionRewriteReflectionLM,
     prompt_sha256,
     resolve_section,
 )
+from gepa.strategies.document_template import VerbatimPromptTemplate
 from gepa.strategies.edit_tools import EditTool
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from gepa.strategies.text_limits import clip_text
@@ -418,6 +420,31 @@ def test_unchanged_rewrite_is_dropped() -> None:
     assert proposal.new_texts == {}
     assert proposal.metadata["three_role_actions"][0]["attempt_status"] == "dropped"
     assert proposal.metadata["react_v2_dropped"] == ["sys"]
+
+
+def run_verbatim_rewrite(parent: str, rewritten: str) -> tuple[Any, RewriteLM]:
+    """Run one rewrite reflection on a verbatim prompt component."""
+    lm = RewriteLM(rewrite_tail("Instructions"), f"```\n{rewritten}\n```")
+    reflection = build_rewrite(lm, templates={"system_prompt": VerbatimPromptTemplate()})
+    proposal, _ = reflection.reflect({"sys": parent}, SYS_REFLECTIVE_DATASET, ["sys"])
+    return proposal, lm
+
+
+def test_verbatim_rewrite_names_no_sections() -> None:
+    """Ask a verbatim prompt rewrite for the direction only, with no section headers."""
+    proposal, lm = run_verbatim_rewrite("Do the task.\n", "Do the task well.")
+    assert lm.calls[1].endswith(  # type: ignore[union-attr]
+        VERBATIM_REWRITE_DIRECTION_SUFFIX.format(direction="Make the politeness rule warmer.", sections="")
+    )
+    assert "Sections to change" not in lm.calls[1]
+    assert proposal.new_texts == {"sys": "Do the task well."}
+
+
+def test_verbatim_rewrite_that_only_strips_whitespace_is_dropped() -> None:
+    """Drop a verbatim rewrite that differs from the parent only in outer whitespace."""
+    proposal, _ = run_verbatim_rewrite("Do the task.\n", "Do the task.")
+    assert proposal.new_texts == {}
+    assert proposal.metadata["three_role_actions"][0]["attempt_status"] == "dropped"
 
 
 def test_rewrite_controller_failure_drops_only_the_job() -> None:

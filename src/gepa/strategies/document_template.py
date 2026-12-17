@@ -23,6 +23,8 @@ from gepa.proposer.reflective_mutation.base import LanguageModel
 
 # Joins the section names of an edit target that spans several sections.
 MULTI_SECTION_JOINER = "+"
+# Marks that join or separate section names in edit targets and Controller replies.
+RESERVED_SECTION_NAME_MARKS = (MULTI_SECTION_JOINER, ",", ";")
 
 # A section header line: exactly two hashes, so "###" sub-headers inside a body
 # do not count as sections.
@@ -113,6 +115,16 @@ class DocumentTemplate:
     kind: str
     sections: dict[str, str]
     is_verbatim: ClassVar[bool] = False
+
+    def __post_init__(self) -> None:
+        """Reject section names that would break multi-section edit targets.
+
+        Raises:
+            ValueError: A section name contains ``+``, ``,`` or ``;``.
+        """
+        for name in self.sections:
+            if any(mark in name for mark in RESERVED_SECTION_NAME_MARKS):
+                raise ValueError(f"Section name {name!r} must not contain any of {RESERVED_SECTION_NAME_MARKS!r}.")
 
     def run_contract(self) -> dict[str, Any]:
         """Identify the document representation used by a resumable optimizer."""

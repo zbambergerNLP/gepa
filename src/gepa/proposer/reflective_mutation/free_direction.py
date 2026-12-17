@@ -114,6 +114,15 @@ Write the new text so that it applies this direction. Change only the sections l
 Keep their '## <Section>' headers. Text outside these sections is taken from the current text. \
 Use the output format that the task above asks for."""
 
+# A verbatim prompt has no section headers, so its rewrite names no sections.
+VERBATIM_REWRITE_DIRECTION_SUFFIX = """
+
+## Direction for this edit
+{direction}
+
+Write the new text so that it applies this direction. Keep the parts of the current text that still work. \
+Use the output format that the task above asks for."""
+
 SECTION_SCOPE = "section"
 # Each direction names one or more sections, and one call rewrites only those sections.
 NAMED_SECTIONS_SCOPE = "named_sections"
@@ -528,8 +537,9 @@ def _splice_sections(
 ) -> tuple[str, str | None]:
     """Copy the named sections of a rewrite into the parent text.
 
-    A named section that the rewrite leaves empty or omits keeps the parent's
-    body. Every section that is not named keeps the parent's body.
+    A named section that the rewrite leaves empty, omits, or changes only in
+    surrounding whitespace keeps the parent's body. Every section that is not
+    named keeps the parent's body.
 
     Args:
         template: Template of the edited component.
@@ -548,8 +558,9 @@ def _splice_sections(
         return parent, f"The rewrite does not match the document sections: {exc}"
     bodies = dict(parent_bodies)
     for section in sections:
-        if new_bodies[section].strip():
-            bodies[section] = new_bodies[section]
+        new_body = new_bodies[section]
+        if new_body.strip() and new_body.strip() != parent_bodies[section].strip():
+            bodies[section] = new_body
     if all(bodies[section] == parent_bodies[section] for section in sections):
         return parent, "The rewrite left the named sections unchanged."
     return template.render(bodies), None
@@ -627,9 +638,11 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
                 }
             )
             chosen = sampling["chosen_sections"]
+            template = self.templates[self._component_kind(name)]
+            suffix = VERBATIM_REWRITE_DIRECTION_SUFFIX if template.is_verbatim else REWRITE_DIRECTION_SUFFIX
             prompt = _append_to_prompt(
                 prompt,
-                REWRITE_DIRECTION_SUFFIX.format(
+                suffix.format(
                     direction=direction or "(no direction text)",
                     sections="\n".join(f"- {section}" for section in chosen),
                 ),
@@ -637,9 +650,7 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
             self.text_limits.check_prompt(prompt)
             raw_output = self.base_lm(prompt)
             rewritten = InstructionProposalSignature.output_extractor(raw_output)["new_instruction"]
-            new_text, dropped_reason = _splice_sections(
-                self.templates[self._component_kind(name)], candidate[name], rewritten, chosen
-            )
+            new_text, dropped_reason = _splice_sections(template, candidate[name], rewritten, chosen)
             if dropped_reason is None:
                 dropped_reason = self._limit_reason(candidate, proposal.new_texts, name, new_text)
             records.append(

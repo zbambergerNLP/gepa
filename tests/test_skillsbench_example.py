@@ -168,6 +168,20 @@ def test_agent_reasoning_effort_reaches_openhands(harness):
     assert definition.runtime["agent_env"] == {**AGENT_ENV_1214, "LLM_REASONING_EFFORT": "none"}
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--agent", "oracle"),
+        ("--agent", "nop"),
+        ("--model", QWEN3_8_27B_MODEL, "--reflection-model", DEEPSEEK_V4_1_FLASH_MODEL),
+    ],
+)
+def test_agent_reasoning_effort_is_refused_where_it_would_not_be_sent(harness, extra):
+    build, _ = harness
+    with pytest.raises(ValueError, match="--agent-reasoning-effort applies only"):
+        build(*extra, "--agent-reasoning-effort", "none")
+
+
 def test_agent_reasoning_effort_rejects_unknown_levels():
     with pytest.raises(SystemExit):
         build_parser("skillsbench", skillsbench.add_arguments).parse_args(["--agent-reasoning-effort", "minimal"])

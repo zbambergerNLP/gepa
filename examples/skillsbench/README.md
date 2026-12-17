@@ -61,18 +61,20 @@ The two roles get different settings:
 
 - The OpenHands agent gets the model and reasoning effort `high` by default.
   `--agent-reasoning-effort` sets another level (`none`, `low`, `medium`,
-  `high` or `xhigh`). BenchFlow
-  has no DeepInfra provider, so the entrypoint gives BenchFlow
+  `high` or `xhigh`). The entrypoint refuses it for any other agent or
+  model, because those runs would not send it. BenchFlow has no DeepInfra
+  provider, so the entrypoint gives BenchFlow
   `--model openai/deepseek-ai/DeepSeek-V4.1-Flash-1214` and
   `--agent-env LLM_BASE_URL=https://api.deepinfra.com/v1/openai`. The agent
   then calls DeepInfra's OpenAI-compatible API. The effort goes through
-  `--agent-env LLM_REASONING_EFFORT=high`, because OpenHands takes no
+  `--agent-env LLM_REASONING_EFFORT=<level>`, because OpenHands takes no
   BenchFlow effort option. OpenHands sends it as a top-level
-  `reasoning_effort` field. A live call on December 16, 2026, with one hard
-  prompt, showed that DeepInfra ignores `low` and `high` for this model:
-  both gave about 5,000 reasoning tokens. Only `none` changes it: it turns
-  thinking off (0 reasoning tokens, about half the time). The agent does not get a temperature, top-p, seed or output
-  limit, so the provider defaults apply. The run identity records an empty
+  `reasoning_effort` field. On December 16, 2026, one live call per level
+  with one hard prompt gave about 5,000 reasoning tokens at `low` and at
+  `high`, and 0 at `none`. The `none` call took about half the wall-clock
+  time of the `high` call. `medium` and `xhigh` were not measured. The
+  agent does not get a temperature, top-p, seed or output limit, so the
+  provider defaults apply. The run identity records an empty
   solver `kwargs`, the BenchFlow model ID in `runtime.bench_model` and the
   agent environment in `runtime.agent_env`.
 - The proposer gets the full DeepSeek-V4.1-Flash settings: temperature 1.0,

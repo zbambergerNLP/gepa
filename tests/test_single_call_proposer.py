@@ -109,6 +109,23 @@ def test_multi_section_limit_counts_only_body_text():
     assert result.changed and result.new_text == region.replace("alpha", "gamma")
 
 
+def test_multi_section_action_constraints_use_plural_wording():
+    """Pluralize the shared action constraints in a multi-section required-edit prompt."""
+    template = TEMPLATES["system_prompt"]
+    first, second = list(template.sections)[:2]
+    region = f"## {first}\nalpha\n\n## {second}\nbeta\n"
+    lm = Mock(spec=LM)
+    lm.complete_with_tools.return_value = ToolCompletion(
+        "", (native(EditTool.REPLACE_TEXT, target="alpha", text="gamma"),)
+    )
+    editor = SingleCallProposer(lm, template, EDIT_TOOL_SETS["broad"])
+    target = EditTarget("sys", f"{first}+{second}")
+    editor.propose(region, target, EditTool.REPLACE_TEXT, "Revise", "", "", [], None, require_edit=True)
+    system = lm.complete_with_tools.call_args.args[0][0]["content"]
+    assert "Both target and anchor must occur inside the selected sections." in system
+    assert all(re.search(re.escape(old) + r"\b", system) is None for old, _ in MULTI_SECTION_WORDING)
+
+
 def test_multi_section_limit_error_names_body_characters():
     """Name the body character count when a multi-section edit exceeds max_chars."""
     template = TEMPLATES["system_prompt"]

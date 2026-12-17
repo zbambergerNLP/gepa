@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from gepa.lm import NativeToolCall, ToolCompletion
@@ -220,6 +220,14 @@ MULTI_SECTION_WORDING: tuple[tuple[str, str], ...] = (
     (
         "INSERT_TEXT accepts an empty anchor to append, including to an empty section.",
         "INSERT_TEXT accepts an empty anchor to append at the end of the region. " + MULTI_SECTION_EMPTY_FILL,
+    ),
+    (
+        "or use an empty anchor to append, including when the selected section is empty.",
+        "or use an empty anchor to append at the end of the region. " + MULTI_SECTION_EMPTY_FILL,
+    ),
+    (
+        "Both target and anchor must occur inside the current section.",
+        "Both target and anchor must occur inside the selected sections.",
     ),
     ("The selected section is empty.", "The selected sections are empty."),
     ("cannot apply to an empty section.", "cannot apply to empty sections."),
@@ -833,9 +841,9 @@ class ReActV2Proposer:
         Returns:
             Updated selected region and atomic log.
 
-        In a multi-section region, an INSERT_TEXT anchor that is exactly a selected ``## <Section>``
-        header matches that header line only, not the same text inside a body line such as
-        ``### <Section> notes``.
+        In a multi-section region, an INSERT_TEXT or MOVE_TEXT anchor that is exactly a selected
+        ``## <Section>`` header matches that header line only, not the same text inside a body line
+        such as ``### <Section> notes``.
 
         Raises:
             EditApplicationError: The literal target or anchor is invalid.
@@ -845,14 +853,17 @@ class ReActV2Proposer:
         header = (
             re.search(rf"(?m)^{re.escape(args.anchor)}$", region_text)
             if len(edit_target.sections) > 1
-            and isinstance(args, InsertTextArgs)
+            and isinstance(args, InsertTextArgs | MoveTextArgs)
             and args.anchor in {f"## {section}" for section in edit_target.sections}
             else None
         )
-        if header is not None and isinstance(args, InsertTextArgs) and args.text:
-            at = header.start() if args.where == "before" else header.end()
-            new_region = region_text[:at] + args.text + region_text[at:]
-            executed = [f"INSERT {args.text!r} {args.where} {args.anchor!r}"]
+        if header is not None and isinstance(args, InsertTextArgs | MoveTextArgs):
+            # Swap the header line for a unique marker so apply_edit anchors on that line.
+            marker = "\x00header\x00"
+            marked = region_text[: header.start()] + marker + region_text[header.end() :]
+            new_region, executed = apply_edit(marked, replace(args, anchor=marker))
+            new_region = new_region.replace(marker, args.anchor)
+            executed = [line.replace(repr(marker), repr(args.anchor)) for line in executed]
         else:
             new_region, executed = apply_edit(region_text, args)
         self.template.replace_region("", edit_target.sections, new_region)

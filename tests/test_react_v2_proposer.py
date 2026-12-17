@@ -1334,6 +1334,40 @@ def test_multi_section_header_anchor_skips_nested_heading_text() -> None:
     assert edited["Role"] == "helper\n### Rules of thumb\n- x" and edited["Rules"] == "- new rule"
 
 
+def test_multi_section_move_lowering_to_header_anchor_skips_nested_heading_text() -> None:
+    """Resolve a MOVE_TEXT lowering's header anchor the same way as its INSERT_TEXT half."""
+    document = TEMPLATE.render({"Role": "You help.\n### Rules of thumb\n- x", "Rules": "Be brief."})
+    region = TEMPLATE.region_text(document, ("Role", "Rules"))
+    calls = [
+        (EditTool.DELETE_TEXT, {"target": "\n- x"}),
+        (EditTool.INSERT_TEXT, {"anchor": "## Rules", "where": "after", "text": "\n- x"}),
+    ]
+    lm = NativeScriptedLM(
+        [
+            ToolCompletion("", (NativeToolCall(f"call-{index}", tool.value, json.dumps(fields)),))
+            for index, (tool, fields) in enumerate(calls)
+        ]
+        + [ToolCompletion("<finish>Done.</finish>", ())]
+    )
+    proposer = ReActV2Proposer(lm, TEMPLATE, EDIT_TOOL_SETS["minimal"], max_iterations=3)
+    result = proposer.propose(region, EditTarget("sys", "Role+Rules"), EditTool.MOVE_TEXT, None, "", "", [], None)
+    edited = TEMPLATE.parse(TEMPLATE.replace_region(document, ("Role", "Rules"), result.new_text))
+    assert result.changed, [step.observation for step in result.steps]
+    assert edited["Role"] == "You help.\n### Rules of thumb" and edited["Rules"] == "- x\nBe brief."
+
+
+def test_multi_section_move_to_header_anchor_skips_nested_heading_text() -> None:
+    """Move text under a selected header line, not into a nested body heading with the same text."""
+    document = TEMPLATE.render({"Role": "You help.\n### Rules of thumb\n- x", "Rules": "Be brief."})
+    region = TEMPLATE.region_text(document, ("Role", "Rules"))
+    proposer = ReActV2Proposer(ScriptedLM([]), TEMPLATE, EDIT_TOOL_SETS["broad"])
+    args = MoveTextArgs(target="\n- x", anchor="## Rules", where="after")
+    new_region, executed = proposer._apply_to_region(region, EditTarget("sys", "Role+Rules"), args)
+    edited = TEMPLATE.parse(TEMPLATE.replace_region(document, ("Role", "Rules"), new_region))
+    assert edited["Role"] == "You help.\n### Rules of thumb" and edited["Rules"] == "- x\nBe brief."
+    assert executed[-1] == "INSERT (moved) '\\n- x' after '## Rules'"
+
+
 def test_multi_section_error_observation_uses_plural_pronoun() -> None:
     """Refer to several selected sections as "their" text after a failed call."""
     _, result = run_two_sections(

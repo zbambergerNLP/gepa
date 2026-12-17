@@ -1318,6 +1318,22 @@ def test_multi_section_header_anchor_fills_empty_section() -> None:
     assert edited["Role"] == "helper" and edited["Rules"] == RULES_TEXT
 
 
+def test_multi_section_header_anchor_skips_nested_heading_text() -> None:
+    """Match a selected header line, not the same text inside a nested body heading."""
+    document = TEMPLATE.render({"Role": "helper\n### Rules of thumb\n- x"})
+    region = TEMPLATE.region_text(document, ("Role", "Rules"))
+    lm = ScriptedLM(
+        [
+            tool_call(EditTool.INSERT_TEXT, anchor="## Rules", where="after", text="\n- new rule"),
+            "<finish>Done.</finish>",
+        ]
+    )
+    proposer = ReActV2Proposer(lm, TEMPLATE, EDIT_TOOL_SETS["broad"], max_iterations=2)
+    result = proposer.propose(region, EditTarget("sys", "Role+Rules"), None, None, "", "", [], None)
+    edited = TEMPLATE.parse(TEMPLATE.replace_region(document, ("Role", "Rules"), result.new_text))
+    assert edited["Role"] == "helper\n### Rules of thumb\n- x" and edited["Rules"] == "- new rule"
+
+
 def test_multi_section_error_observation_uses_plural_pronoun() -> None:
     """Refer to several selected sections as "their" text after a failed call."""
     _, result = run_two_sections(

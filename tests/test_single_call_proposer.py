@@ -109,6 +109,22 @@ def test_multi_section_limit_counts_only_body_text():
     assert result.changed and result.new_text == region.replace("alpha", "gamma")
 
 
+def test_multi_section_limit_error_names_body_characters():
+    """Name the body character count when a multi-section edit exceeds max_chars."""
+    template = TEMPLATES["system_prompt"]
+    first, second = list(template.sections)[:2]
+    region = f"## {first}\nalpha\n\n## {second}\nbeta\n"
+    lm = Mock(spec=LM)
+    lm.complete_with_tools.return_value = ToolCompletion(
+        "", (native(EditTool.REPLACE_TEXT, target="alpha", text="gamma"),)
+    )
+    editor = SingleCallProposer(lm, template, EDIT_TOOL_SETS["broad"])
+    target = EditTarget("sys", f"{first}+{second}")
+    result = editor.propose(region, target, EditTool.REPLACE_TEXT, "Revise", "", "", [], len("gammabeta") - 1)
+    assert not result.changed
+    assert "Edited sections hold 9 body characters, exceeding max_chars=8." in str(result.dropped_reason)
+
+
 def test_multi_section_prompt_uses_plural_wording():
     """Describe a multi-section region in plural words and region task keys."""
     template = TEMPLATES["system_prompt"]

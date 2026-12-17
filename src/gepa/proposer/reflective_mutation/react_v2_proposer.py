@@ -833,12 +833,28 @@ class ReActV2Proposer:
         Returns:
             Updated selected region and atomic log.
 
+        In a multi-section region, an INSERT_TEXT anchor that is exactly a selected ``## <Section>``
+        header matches that header line only, not the same text inside a body line such as
+        ``### <Section> notes``.
+
         Raises:
             EditApplicationError: The literal target or anchor is invalid.
             MalformedDocumentError: The result contains a section header that
                 the region does not allow.
         """
-        new_region, executed = apply_edit(region_text, args)
+        header = (
+            re.search(rf"(?m)^{re.escape(args.anchor)}$", region_text)
+            if len(edit_target.sections) > 1
+            and isinstance(args, InsertTextArgs)
+            and args.anchor in {f"## {section}" for section in edit_target.sections}
+            else None
+        )
+        if header is not None and isinstance(args, InsertTextArgs) and args.text:
+            at = header.start() if args.where == "before" else header.end()
+            new_region = region_text[:at] + args.text + region_text[at:]
+            executed = [f"INSERT {args.text!r} {args.where} {args.anchor!r}"]
+        else:
+            new_region, executed = apply_edit(region_text, args)
         self.template.replace_region("", edit_target.sections, new_region)
         return new_region, executed
 

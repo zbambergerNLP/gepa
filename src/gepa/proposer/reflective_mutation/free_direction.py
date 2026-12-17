@@ -106,6 +106,11 @@ FREE_DIRECTION_REWRITE_PROMPT = FREE_DIRECTION_PROMPT.replace(
     "The editor rewrites only those sections to realize the drawn direction. ",
 ).replace(_SECTION_TAG, "<section>section name; another section name</section>\n")
 
+# The rewrite prompt for a verbatim component: it has one section, so the editor rewrites the whole text.
+VERBATIM_REWRITE_PROMPT = FREE_DIRECTION_PROMPT.replace(
+    _SECTION_RULE, "The editor rewrites the whole document to realize the drawn direction. "
+).replace(_SECTION_TAG, "")
+
 # Appended to vanilla GEPA's instruction-proposal prompt for the named-section rewrite.
 REWRITE_DIRECTION_SUFFIX = """
 
@@ -298,6 +303,12 @@ class FreeDirectionRewriteSelector(SectionedSelector[DirectionSlot]):
     prompt_template = FREE_DIRECTION_REWRITE_PROMPT
 
 
+class VerbatimRewriteSelector(SectionedSelector[DirectionSlot]):
+    """Tail selector over free-form direction slots for a verbatim component; it names no section."""
+
+    prompt_template = VERBATIM_REWRITE_PROMPT
+
+
 def direction_slots(k: int) -> list[DirectionSlot]:
     """Build ``k`` empty direction slots.
 
@@ -375,6 +386,8 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
     # NAMED_SECTIONS_SCOPE: each direction names one or more sections, and one call rewrites only those.
     scope = SECTION_SCOPE
     selector_cls: type[SectionedSelector[DirectionSlot]] = FreeDirectionSelector
+    # Selector for a verbatim component in a named-section rewrite; None uses selector_cls.
+    verbatim_selector_cls: type[SectionedSelector[DirectionSlot]] | None = None
     controller_prompt = FREE_DIRECTION_PROMPT
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -447,7 +460,10 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             raise ValueError("Free-form directions require one fixed component per edit.")
         name = components[0]
         template, view, traces = self._controller_context(candidate, reflective_dataset, name)
-        selector = self.selector_cls(
+        selector_cls = self.selector_cls
+        if template.is_verbatim and self.verbatim_selector_cls is not None:
+            selector_cls = self.verbatim_selector_cls
+        selector = selector_cls(
             direction_slots(self.k),
             self.controller_lm,
             k=self.k,
@@ -597,7 +613,20 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
     controller_factorization = "free_direction_rewrite"
     scope = NAMED_SECTIONS_SCOPE
     selector_cls = FreeDirectionRewriteSelector
+    verbatim_selector_cls = VerbatimRewriteSelector
     controller_prompt = FREE_DIRECTION_REWRITE_PROMPT
+
+    def controller_policy(self) -> dict[str, Any]:
+        """Return the inherited policy, with a hash over both rewrite Controller prompts.
+
+        Returns:
+            Factorization, policy version, menu source and prompt hash.
+        """
+        policy = super().controller_policy()
+        policy["prompt_sha256"] = prompt_sha256(
+            self.controller_prompt, VERBATIM_REWRITE_PROMPT, DIRECTION_FEEDBACK_GUIDANCE
+        )
+        return policy
 
     def _reflect_operated(
         self,
@@ -782,7 +811,9 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
         contract["react_execution"] = {
             **REWRITE_EXECUTION_CONTRACT,
             "prompt_sha256": prompt_sha256(
-                InstructionProposalSignature.default_prompt_template, REWRITE_DIRECTION_SUFFIX
+                InstructionProposalSignature.default_prompt_template,
+                REWRITE_DIRECTION_SUFFIX,
+                VERBATIM_REWRITE_DIRECTION_SUFFIX,
             ),
         }
         return contract

@@ -27,6 +27,7 @@ from gepa.proposer.reflective_mutation.free_direction import (
     FREE_DIRECTION_REWRITE_PROMPT,
     REWRITE_DIRECTION_SUFFIX,
     VERBATIM_REWRITE_DIRECTION_SUFFIX,
+    VERBATIM_REWRITE_PROMPT,
     FreeDirectionReflectionLM,
     FreeDirectionRewriteReflectionLM,
     prompt_sha256,
@@ -469,6 +470,8 @@ def test_verbatim_rewrite_controller_sees_the_raw_text() -> None:
         reflection = build_rewrite(lm, templates={"system_prompt": VerbatimPromptTemplate()})
         proposal, _ = reflection.reflect({"sys": "Do the task.\n"}, SYS_REFLECTIVE_DATASET, ["sys"])
         assert "## Instructions" not in lm.calls[0]  # type: ignore[operator]
+        assert "The editor rewrites the whole document" in lm.calls[0]  # type: ignore[operator]
+        assert "<section>" not in lm.calls[0]  # type: ignore[operator]
         assert "Do the task." in lm.calls[0]  # type: ignore[operator]
         sampling = proposal.metadata["three_role_actions"][0]["controller_sampling"]
         assert sampling["chosen_sections"] == ["Instructions"]
@@ -492,13 +495,15 @@ def test_rewrite_run_contract_names_the_rewrite_editor() -> None:
     contract = build_rewrite(RewriteLM("", "")).run_contract({"sys": PROMPT})
     assert contract["controller"]["factorization"] == "free_direction_rewrite"
     assert contract["controller"]["prompt_sha256"] == prompt_sha256(
-        FREE_DIRECTION_REWRITE_PROMPT, DIRECTION_FEEDBACK_GUIDANCE
+        FREE_DIRECTION_REWRITE_PROMPT, VERBATIM_REWRITE_PROMPT, DIRECTION_FEEDBACK_GUIDANCE
     )
     assert contract["max_proposer_model_calls"] == 1
     assert contract["react_execution"]["scope"] == "named_sections"
     assert contract["react_execution"]["version"] == 2
     assert contract["react_execution"]["prompt_sha256"] == prompt_sha256(
-        InstructionProposalSignature.default_prompt_template, REWRITE_DIRECTION_SUFFIX
+        InstructionProposalSignature.default_prompt_template,
+        REWRITE_DIRECTION_SUFFIX,
+        VERBATIM_REWRITE_DIRECTION_SUFFIX,
     )
 
 

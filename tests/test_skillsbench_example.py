@@ -502,7 +502,15 @@ def test_level_one_react_v2_control_gets_its_own_run_directory(harness, monkeypa
 
 @pytest.mark.parametrize(
     "condition",
-    ["vanilla", "counterfactual", "react_v2", "react_v2_random", "react_v2_free_vs", "react_v2_free_vs_rewrite"],
+    [
+        "vanilla",
+        "counterfactual",
+        "react_v2",
+        "react_v2_random",
+        "react_v2_free_vs",
+        "react_v2_free_vs_rewrite",
+        "react_v2_counterfactual",
+    ],
 )
 def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch, condition):
     build, _ = harness

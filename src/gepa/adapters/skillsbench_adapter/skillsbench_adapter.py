@@ -245,9 +245,11 @@ class SkillsBenchConfig:
         max_trace_chars: Character limit for the agent trace in reflection feedback.
         missing_result_retries: How many more ``bench eval run`` calls a task gets when BenchFlow
             writes no result for it, for example when Docker does not answer, or when its sandbox
-            failed before the agent started (an unscored result with no tool calls and no model
-            tokens, for example a failed image build). A task that still has no result scores 0.0,
-            and its output and trajectory carry BenchFlow's error as the error.
+            failed before the agent started (an unscored result with no tool calls, model tokens,
+            model reply, verifier result or agent setup, for example a failed image build). A task
+            also runs again when BenchFlow marked every attempt "retried" and so kept none. A task
+            that still has no result scores 0.0, and its output and trajectory carry BenchFlow's
+            error as the error. An attempt that BenchFlow retried scores 0.0, even with a reward.
     """
 
     agent: str
@@ -471,9 +473,14 @@ class SkillsBenchAdapter(GEPAAdapter[SkillsBenchTask, SkillsBenchTrajectory, Ski
                 f"BenchFlow wrote no result for task {task_id!r} in {job_dir} "
                 f"(exit code {completed.returncode}): {detail}"
             )
-        # Retries write more rollout folders. Use the newest one that reached the agent, because a later
-        # start failure would hide what the agent did (for example an out-of-memory kill).
-        newest_first = sorted(matches, key=lambda p: (p / "result.json").stat().st_mtime, reverse=True)
+        # Retries write more rollout folders. Use BenchFlow's "final" attempt, then the newest one, that
+        # reached the agent, because a later start failure would hide what the agent did (for example an
+        # out-of-memory kill).
+        newest_first = sorted(
+            matches,
+            key=lambda p: (_attempt_decision(p) == "final", (p / "result.json").stat().st_mtime),
+            reverse=True,
+        )
         results = [json.loads((p / "result.json").read_text()) for p in newest_first]
         if all(_attempt_decision(p) == "retried" for p in newest_first):
             # BenchFlow retried every attempt but kept none, so it stopped before the task finished.
@@ -614,8 +621,9 @@ def _attempt_decision(rollout_dir: Path) -> str | None:
 
 def _benchflow_retried(rollout_dir: Path, task_id: str) -> bool:
     """Return True when BenchFlow retried this attempt, so it is not the trial's final result."""
-    if _attempt_decision(rollout_dir) == "retried":
-        return True
+    decision = _attempt_decision(rollout_dir)
+    if decision is not None:
+        return decision == "retried"
     # Without a decision record, a newer rollout of the task shows that BenchFlow tried again.
     mtime = (rollout_dir / "result.json").stat().st_mtime
     return any(f.stat().st_mtime > mtime for f in rollout_dir.parent.glob(f"{task_id}__*/result.json"))

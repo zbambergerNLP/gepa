@@ -67,8 +67,12 @@ with no reward (for example an agent timeout) scores 0.0, as in BenchFlow's own
 summary. If BenchFlow writes no `result.json` for a requested task (for example
 when Docker does not answer), the adapter runs that task again
 `missing_result_retries` times (default 1). The same retry covers a sandbox that
-failed before the agent started: an unscored result with no tool calls and no
-model tokens, for example a failed image build. A task that still has no result
+failed before the agent started: an unscored result with no tool calls, model
+tokens, model reply, verifier result or agent setup, for example a failed image
+build. The task also runs again when BenchFlow marked every attempt "retried"
+and so kept none, because BenchFlow stopped early. An attempt that BenchFlow
+retried scores 0.0, even when its `result.json` has a reward, as in BenchFlow's
+own summary. A task that still has no result
 scores 0.0, and its `error` holds BenchFlow's error, so one infrastructure
 failure does not stop an optimization run. When the kernel killed a process for
 memory, the `error` says so, so reflection sees that the sandbox ran out of memory.

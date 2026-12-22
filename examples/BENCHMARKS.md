@@ -10,8 +10,8 @@ runner rejects user-prompt and other editable component kinds, unless a benchmar
 gives that kind its own template. Each adapter also validates its exact candidate
 keys. Task inputs, demonstrations, tool definitions, auxiliary prompts, parsers,
 and workflows stay fixed. HotPotQA exposes the system instructions of its four
-fixed DSPy predictors. SkillsBench also edits the ordered list of skills that the
-agent loads; the skill files themselves stay fixed.
+fixed DSPy predictors. SkillsBench exposes only its agent instruction; each task
+keeps its own skills.
 
 For execution on this computer with a hosted model API, see the
 [local OpenRouter setup](local_api/README.md). It supports explicit solver and

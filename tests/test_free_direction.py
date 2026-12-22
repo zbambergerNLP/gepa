@@ -28,8 +28,10 @@ from gepa.proposer.reflective_mutation.free_direction import (
     REWRITE_DIRECTION_SUFFIX,
     VERBATIM_REWRITE_DIRECTION_SUFFIX,
     VERBATIM_REWRITE_PROMPT,
+    WHOLE_DIRECTION_FEEDBACK_GUIDANCE,
     FreeDirectionReflectionLM,
     FreeDirectionRewriteReflectionLM,
+    FreeDirectionWholeReflectionLM,
     prompt_sha256,
     resolve_section,
 )
@@ -507,14 +509,120 @@ def test_rewrite_run_contract_names_the_rewrite_editor() -> None:
     )
 
 
-def test_rewrite_condition_is_wired_like_free_vs() -> None:
-    """Register the rewrite arm as an opt-in level-1 directed condition."""
+@pytest.mark.parametrize(
+    ("condition", "strategy"),
+    [
+        ("react_v2_free_vs_rewrite", FreeDirectionRewriteReflectionLM),
+        ("react_v2_free_vs_whole", FreeDirectionWholeReflectionLM),
+    ],
+)
+def test_rewrite_conditions_are_wired_like_free_vs(condition: str, strategy: type) -> None:
+    """Register both rewrite arms as opt-in level-1 directed conditions."""
     parser = argparse.ArgumentParser()
     add_variant_arguments(parser)
-    condition = "react_v2_free_vs_rewrite"
     assert condition in DIRECTED_CONDITIONS and condition in OPT_IN_CONDITIONS and condition not in CONDITIONS
-    assert benchmark_runner.DIRECTED_STRATEGIES[condition] is FreeDirectionRewriteReflectionLM
+    assert benchmark_runner.DIRECTED_STRATEGIES[condition] is strategy
     assert variant_settings(parser.parse_args(["--condition", condition]), condition)["reflection_level"] == 1
     for flags in (["--reflection-level", "2"], ["--editor-mode", "single_call"]):
         with pytest.raises(ValueError, match=condition):
             variant_settings(parser.parse_args(["--condition", condition, *flags]), condition)
+
+
+WHOLE_DIRECTIONS = rewrite_tail("Rules")
+
+
+def run_whole(rewritten: str, controller_reply: str = WHOLE_DIRECTIONS) -> tuple[Any, RewriteLM]:
+    """Run one no-location reflection on the structured prompt."""
+    lm = RewriteLM(controller_reply, f"```\n{rewritten}\n```")
+    reflection = FreeDirectionWholeReflectionLM(
+        lm,
+        level=1,
+        k=3,
+        tau=0.2,
+        rng=random.Random(0),
+        proposal_policy="independent",
+        base_lm_run_identity={"test_lm": "RewriteLM"},
+    )
+    proposal, _ = reflection.reflect({"sys": PROMPT}, SYS_REFLECTIVE_DATASET, ["sys"])
+    return proposal, lm
+
+
+def test_whole_controller_is_asked_for_no_location() -> None:
+    """Show the raw structured text and ask only for what to change."""
+    _, lm = run_whole(REWRITTEN)
+    controller_prompt = lm.calls[0]
+    assert isinstance(controller_prompt, str)
+    assert PROMPT in controller_prompt
+    assert "The editor rewrites the whole document" in controller_prompt
+    assert "<section>" not in controller_prompt
+    assert "Section inventory" not in controller_prompt
+    assert re.findall(r"^- (\S+): ", controller_prompt, re.M) == ["d1", "d2", "d3"]
+    assert WHOLE_DIRECTION_FEEDBACK_GUIDANCE in controller_prompt
+    assert "hypothesis until evaluation supports it.\n" in WHOLE_DIRECTION_FEEDBACK_GUIDANCE
+    for other_arm_rule in ("selected region", "semantic action", "Manifestor", "catalog's"):
+        assert other_arm_rule not in controller_prompt
+
+
+def test_whole_editor_is_vanilla_plus_the_direction() -> None:
+    """Make one vanilla instruction-proposal call that names no section."""
+    _, lm = run_whole(REWRITTEN)
+    assert len(lm.calls) == 2
+    expected = InstructionProposalSignature.prompt_renderer(
+        {"current_instruction_doc": PROMPT, "dataset_with_feedback": SYS_REFLECTIVE_DATASET["sys"]}
+    )
+    assert lm.calls[1] == expected + VERBATIM_REWRITE_DIRECTION_SUFFIX.format(
+        direction="Make the politeness rule warmer."
+    )
+
+
+@pytest.mark.parametrize(
+    "rewritten", [REWRITTEN.replace("helper", "expert"), "Be kind.", "## Bogus\nbe kind"], ids=["all", "plain", "new"]
+)
+def test_whole_rewrite_is_kept_whole(rewritten: str) -> None:
+    """Keep every change, also in sections nobody named and in texts with other headers."""
+    proposal, _ = run_whole(rewritten)
+    assert proposal.new_texts == {"sys": rewritten.strip()}
+    record = proposal.metadata["three_role_actions"][0]
+    assert record["attempt_status"] == "completed"
+    assert record["action_choice"] == "d3@whole_component"
+    assert record["edit_target"] == "sys:whole_component"
+    assert "chosen_sections" not in record["controller_sampling"]
+
+
+def test_whole_unchanged_rewrite_is_dropped() -> None:
+    """Drop a rewrite that returns the parent text."""
+    proposal, _ = run_whole(PROMPT)
+    assert proposal.new_texts == {}
+    assert proposal.metadata["three_role_actions"][0]["attempt_status"] == "dropped"
+
+
+def test_whole_accepts_a_parent_without_sections() -> None:
+    """Edit a parent whose earlier rewrite removed the section headers."""
+    lm = RewriteLM(WHOLE_DIRECTIONS, "```\nBe very kind.\n```")
+    reflection = FreeDirectionWholeReflectionLM(
+        lm, level=1, k=3, tau=0.2, rng=random.Random(0), proposal_policy="independent"
+    )
+    proposal, _ = reflection.reflect({"sys": "Be kind."}, SYS_REFLECTIVE_DATASET, ["sys"])
+    assert proposal.new_texts == {"sys": "Be very kind."}
+
+
+def test_whole_run_contract_names_the_whole_rewrite() -> None:
+    """Hash the no-location prompts and describe the one-call whole rewrite."""
+    reflection = FreeDirectionWholeReflectionLM(
+        RewriteLM("", ""),
+        level=1,
+        k=3,
+        tau=0.2,
+        proposal_policy="independent",
+        base_lm_run_identity={"test_lm": "RewriteLM"},
+    )
+    contract = reflection.run_contract({"sys": PROMPT})
+    assert contract["controller"]["factorization"] == "free_direction_whole"
+    assert contract["controller"]["prompt_sha256"] == prompt_sha256(
+        VERBATIM_REWRITE_PROMPT, WHOLE_DIRECTION_FEEDBACK_GUIDANCE
+    )
+    assert contract["max_proposer_model_calls"] == 1
+    assert contract["react_execution"]["scope"] == "whole_component"
+    assert contract["react_execution"]["prompt_sha256"] == prompt_sha256(
+        InstructionProposalSignature.default_prompt_template, VERBATIM_REWRITE_DIRECTION_SUFFIX
+    )

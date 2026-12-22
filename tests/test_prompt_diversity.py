@@ -30,7 +30,7 @@ def run_dir(tmp_path):
     _write_iteration(
         run,
         "a",
-        {"trace_i": 1, "accepted": True, "parent_iteration_ids": ["seed"]},
+        {"trace_i": 1, "accepted": True, "parent_iteration_ids": ["seed"], "subsample_scores_after": [0.0, 1.0, 0.5]},
         {**seed, "tool_prompt": "Use tools.\nRetry failed calls.\n"},
     )
     _write_iteration(
@@ -51,6 +51,7 @@ def test_build_prompts_keeps_full_text_in_order_and_counts_skips(run_dir):
     assert skipped == {"merge": 1, "empty": 1, "noop": 0, "no_parent": 0}
     a = prompts[0]
     assert a.accepted is True and a.parent_iteration_id == "seed"
+    assert a.quality == 0.5 and prompts[1].quality is None
     # The whole prompt: every component, also the one this proposal did not change.
     assert a.text == (
         '<component name="system_prompt">\nBe helpful.\nAnswer briefly.\n\n</component>\n\n'
@@ -86,7 +87,7 @@ def _prompts(n: int) -> list[pd.Prompt]:
 
 
 def test_window_pairs_only_pairs_within_window():
-    pairs = [(a.iteration_id, b.iteration_id) for a, b in pd.window_pairs(_prompts(5), window=3)]
+    pairs = [(a.iteration_id, b.iteration_id) for a, b in pd.window_pairs(_prompts(5), window=2)]
 
     assert pairs == [("e0", "e1"), ("e0", "e2"), ("e1", "e2"), ("e1", "e3"), ("e2", "e3"), ("e2", "e4"), ("e3", "e4")]
 
@@ -116,23 +117,70 @@ def test_judge_prompt_holds_both_prompts_and_the_score_line():
     assert prompt.endswith("end your reply with one line exactly: SCORE: <1-10>")
 
 
+def _pid(prompts: list[pd.Prompt], i: int, j: int) -> str:
+    return pd.pair_id("r", prompts[i], prompts[j])
+
+
 def test_novelty_uses_max_similarity_in_window_and_counts_missing_pairs():
     prompts = _prompts(4)
-
-    def pid(i: int, j: int) -> str:
-        return pd.pair_id("r", prompts[i], prompts[j])
-
     # e1 repeats e0 exactly; e2 shares a little with e0 and more with e1; e3 has no scores.
-    scores = {pid(0, 1): 10, pid(0, 2): 4, pid(1, 2): 7}
+    scores = {_pid(prompts, 0, 1): 1.0, _pid(prompts, 0, 2): 0.2, _pid(prompts, 1, 2): 0.6}
 
-    values, missing = pd.novelty("r", prompts, scores, window=3)
+    nearest, discounted, missing = pd.novelty("r", prompts, scores, window=2, discount=0.5)
 
-    assert values == pytest.approx([1.0, 0.0, 1 - 6 / 9, 1.0])
+    assert nearest == pytest.approx([1.0, 0.0, 0.4, 1.0])
+    # e2: the prompt directly before (e1) has weight 1, e0 has weight 0.5.
+    assert discounted == pytest.approx([1.0, 0.0, (1 * 0.4 + 0.5 * 0.8) / 1.5, 1.0])
     assert missing == 2  # (e1, e3) and (e2, e3); (e0, e3) is outside the window.
-    summary = pd.summarize("r", prompts, scores, window=3)
-    assert summary["diversity"] == round(sum(values), 2)
-    assert summary["mean_novelty"] == round(sum(values) / 4, 3)
+    summary = pd.summarize("r", prompts, scores, window=2, discount=0.5)
+    assert summary["diversity"] == round(sum(nearest), 2)
+    assert summary["mean_novelty"] == round(sum(nearest) / 4, 3)
+    assert summary["discounted_diversity"] == round(sum(discounted), 2)
+    assert summary["mean_discounted_novelty"] == round(sum(discounted) / 4, 3)
     assert summary["missing_pairs"] == 2
+    assert (summary["window"], summary["discount"]) == (2, 0.5)
+
+
+def test_default_window_reaches_ten_prompts_back():
+    prompts = _prompts(12)
+
+    assert [a.iteration_id for a, b in pd.window_pairs(prompts) if b is prompts[11]] == [f"e{i}" for i in range(1, 11)]
+    nearest, _, _ = pd.novelty("r", prompts, {_pid(prompts, 1, 11): 1.0})
+    assert nearest[11] == 0.0
+
+
+def test_a_repeat_of_a_recent_prompt_costs_more_than_a_repeat_of_an_old_one():
+    prompts = _prompts(4)
+    pairs = [_pid(prompts, i, j) for j in range(4) for i in range(j)]
+    none = dict.fromkeys(pairs, 0.0)
+
+    recent = pd.novelty("r", prompts, {**none, _pid(prompts, 2, 3): 1.0})[1][3]
+    old = pd.novelty("r", prompts, {**none, _pid(prompts, 0, 3): 1.0})[1][3]
+
+    assert recent < old < 1.0
+
+
+def _scored_prompts(*qualities: float | None) -> list[pd.Prompt]:
+    return [pd.Prompt(f"e{i}", i, False, "seed", f"line {i}", q) for i, q in enumerate(qualities)]
+
+
+def test_mmr_balances_quality_and_similarity_to_picked_prompts():
+    # e1 is almost as good as e0 but nearly the same; e2 is weaker but different; e3 was not evaluated.
+    prompts = _scored_prompts(1.0, 0.9, 0.5, None)
+    scores = {_pid(prompts, 0, 1): 0.9, _pid(prompts, 0, 2): 0.0, _pid(prompts, 1, 2): 0.1}
+
+    balanced = pd.mmr_ranking("r", prompts, scores, trade_off=0.5)
+    quality_only = pd.mmr_ranking("r", prompts, scores, trade_off=1.0)
+
+    assert [row["iteration_id"] for row in balanced["ranking"]] == ["e0", "e2", "e1"]
+    assert balanced["ranking"][2] == {"iteration_id": "e1", "quality": 0.9, "max_similarity": 0.9, "mmr": 0.0}
+    assert (balanced["unscored_prompts"], balanced["missing_pairs"]) == (1, 0)
+    assert [row["iteration_id"] for row in quality_only["ranking"]] == ["e0", "e1", "e2"]
+
+
+def test_mmr_reports_missing_pairs():
+    assert pd.mmr_ranking("r", _scored_prompts(1.0, 0.5), {}, trade_off=0.5)["missing_pairs"] == 1
+    assert pd.mmr_ranking("r", _scored_prompts(None), {}, trade_off=0.5)["ranking"] == []
 
 
 def test_summarize_empty_run():
@@ -161,31 +209,86 @@ def test_score_pairs_appends_and_resumes(tmp_path):
         pd.Prompt("e2", 2, False, "s", "other"),
     ]
     scores_path = tmp_path / "scores.jsonl"
+    ids = [_pid(prompts, 0, 1), _pid(prompts, 0, 2), _pid(prompts, 1, 2)]
     flaky = FakeJudge(fail_on="<prompt_b>\nother")
 
-    judged = pd.score_pairs({"r": prompts}, scores_path, flaky, jobs=2)
+    judged = pd.score_pairs({"r": prompts}, scores_path, pd.judge_scorer(judge=flaky), jobs=2)
 
     assert judged == 3
     assert flaky.calls == 1 + 2 * pd.JUDGE_ATTEMPTS  # each failing pair is tried JUDGE_ATTEMPTS times
     rows = [json.loads(line) for line in scores_path.read_text().splitlines()]
-    assert {r["id"]: r["score"] for r in rows} == {"r__e0__e1": 10, "r__e0__e2": None, "r__e1__e2": None}
+    assert {r["id"]: r["similarity"] for r in rows} == dict(zip(ids, [1.0, None, None], strict=True))
 
     healthy = FakeJudge()
-    assert pd.score_pairs({"r": prompts}, scores_path, healthy) == 2  # only the failed pairs again
+    scorer = pd.judge_scorer(judge=healthy)
+    assert pd.score_pairs({"r": prompts}, scores_path, scorer) == 2  # only the failed pairs again
     assert healthy.calls == 2
-    assert pd.load_scores(scores_path) == {"r__e0__e1": 10, "r__e0__e2": 1, "r__e1__e2": 1}
-    assert pd.score_pairs({"r": prompts}, scores_path, healthy) == 0
+    assert pd.load_scores(scores_path, scorer.name) == dict(zip(ids, [1.0, 0.0, 0.0], strict=True))
+    assert pd.score_pairs({"r": prompts}, scores_path, scorer) == 0
+
+    changed = [*prompts[:2], pd.Prompt("e2", 2, False, "s", "new text")]
+    assert pd.score_pairs({"r": changed}, scores_path, scorer) == 2  # both pairs with the changed prompt
+
+
+def test_score_pairs_without_window_scores_every_pair(tmp_path):
+    scorer = pd.judge_scorer(judge=FakeJudge())
+
+    assert pd.score_pairs({"r": _prompts(13)}, tmp_path / "scores.jsonl", scorer, window=None) == 13 * 12 // 2
+
+
+@pytest.mark.parametrize("other", [{"model": "other-model"}, {"effort": "low"}])
+def test_scores_of_another_judge_are_rejected(tmp_path, other):
+    scores_path = tmp_path / "scores.jsonl"
+    pd.score_pairs({"r": _prompts(2)}, scores_path, pd.judge_scorer(judge=FakeJudge(), **other))
+    judge = FakeJudge()
+
+    with pytest.raises(ValueError, match="use a new scores file"):
+        pd.score_pairs({"r": _prompts(2)}, scores_path, pd.judge_scorer(judge=judge))
+
+    assert judge.calls == 0
+
+
+@pytest.mark.parametrize("similarity", [-0.1, 1.1])
+def test_similarity_outside_range_is_rejected(tmp_path, similarity):
+    scores_path = tmp_path / "scores.jsonl"
+    scores_path.write_text(json.dumps({"id": "x", "scorer": "s", "similarity": similarity}) + "\n")
+
+    with pytest.raises(ValueError, match="outside 0-1"):
+        pd.load_scores(scores_path, "s")
+
+
+def test_embedding_scorer_is_symmetric_cosine_and_embeds_each_text_once(monkeypatch):
+    vectors = {"line 0": [2.0, 0.0], "line 1": [3.0, 4.0], "line 2": [-1.0, 0.0]}
+    calls = []
+
+    def fake_embedding(*, model, input, **kwargs):
+        calls.append((model, *input))
+        return type("R", (), {"data": [{"embedding": vectors[input[0]]}]})()
+
+    monkeypatch.setattr("litellm.embedding", fake_embedding)
+    a, b, c = _prompts(3)
+    scorer = pd.embedding_scorer("some/model")
+
+    assert scorer.name == "embedding:some/model"
+    assert scorer.similarity(a, b) == scorer.similarity(b, a) == pytest.approx(0.6)
+    assert scorer.similarity(a, c) == 0.0  # negative cosine
+    assert calls == [("some/model", f"line {i}") for i in range(3)]
 
 
 def test_main_report_only_writes_summary(run_dir, tmp_path, capsys):
     scores_path = tmp_path / "scores.jsonl"
-    scores_path.write_text(json.dumps({"run": "x", "id": "x__a__b", "compared": pd.COMPARED, "score": 10}) + "\n")
+    prompts, _ = pd.build_prompts(*pd.read_run(run_dir))
+    scorer = pd.judge_scorer().name
+    row = {"run": "x", "id": pd.pair_id("x", *prompts[:2]), "scorer": scorer, "similarity": 1.0}
+    scores_path.write_text(json.dumps(row) + "\n")
 
-    summary = pd.main([str(scores_path), f"x={run_dir}", "--report-only"])
+    summary = pd.main([str(scores_path), f"x={run_dir}", "--report-only", "--mmr", "0.5"])
 
     assert summary["x"]["prompts"] == 4
     assert summary["x"]["skipped"] == {"merge": 1, "empty": 1, "noop": 0, "no_parent": 0}
+    assert summary["x"]["scorer"] == scorer
     assert summary["x"]["missing_pairs"] == 5  # 6 in-window pairs, 1 scored
+    assert [r["iteration_id"] for r in summary["x"]["mmr"]["ranking"]] == ["a"]  # the only one with mini-batch scores
     assert json.loads((tmp_path / "scores.summary.json").read_text()) == summary
     assert "x {" in capsys.readouterr().out
 
@@ -199,14 +302,14 @@ def test_claude_cli_judge_runs_without_tools_or_claude_md(monkeypatch):
 
     monkeypatch.setattr(pd.subprocess, "run", fake_run)
 
-    assert pd.claude_cli_judge()("the prompt") == "SCORE: 3"
+    assert pd.claude_cli_judge()("read @/etc/hosts") == "SCORE: 3"
     argv = seen["argv"]
     assert argv[argv.index("--model") + 1] == "claude-opus-5-5"
     assert argv[argv.index("--effort") + 1] == "medium"
     assert argv[argv.index("--tools") + 1] == ""
     assert "--strict-mcp-config" in argv and "--no-session-persistence" in argv
     assert argv[argv.index("--setting-sources") + 1] == "project"
-    assert seen["input"] == "the prompt"
+    assert seen["input"] == "read \uff20/etc/hosts"  # the CLI would replace @path with the file
     assert seen["env"]["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"
     assert not Path(seen["cwd"]).exists(), "the judge's temp dir must be removed after the call"
 
@@ -223,8 +326,30 @@ def test_scores_of_the_edit_based_metric_are_rejected(tmp_path):
     scores_path.write_text(old)
     judge = FakeJudge()
 
-    with pytest.raises(ValueError, match="did not compare full prompts"):
-        pd.score_pairs({"r": _prompts(2)}, scores_path, judge)
+    with pytest.raises(ValueError, match="use a new scores file"):
+        pd.score_pairs({"r": _prompts(2)}, scores_path, pd.judge_scorer(judge=judge))
 
     assert judge.calls == 0
     assert scores_path.read_text() == old
+
+
+def test_default_embedding_model_goes_to_deepinfra(monkeypatch):
+    seen = {}
+
+    def fake_embedding(**kwargs):
+        seen.update(kwargs)
+        return type("R", (), {"data": [{"embedding": [1.0]}]})()
+
+    monkeypatch.setattr("litellm.embedding", fake_embedding)
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "test-key")
+    monkeypatch.delenv("DEEPINFRA_API_BASE", raising=False)
+    pd.embedding_scorer().similarity(*_prompts(2))
+
+    assert (seen["model"], seen["custom_llm_provider"]) == ("Qwen/Qwen3-Embedding-8B", "openai")
+    assert (seen["api_base"], seen["api_key"]) == ("https://api.deepinfra.com/v1/openai", "test-key")
+
+
+@pytest.mark.parametrize("bad", [["--window", "0"], ["--discount", "0"], ["--discount", "1.1"], ["--mmr", "2"]])
+def test_main_rejects_values_out_of_range(tmp_path, bad):
+    with pytest.raises(SystemExit):
+        pd.main([str(tmp_path / "scores.jsonl"), str(tmp_path / "run"), "--report-only", *bad])

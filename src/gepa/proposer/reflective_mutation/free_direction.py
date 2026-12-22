@@ -163,13 +163,16 @@ WHOLE_REWRITE_EXECUTION_CONTRACT = {
     "max_tool_calls": 0,
 }
 
-DIRECTION_FEEDBACK_GUIDANCE = (
-    GENERALIZATION_GUIDANCE
-    + "\n"
-    + CONTROLLER_AUTHORITY_GUIDANCE
-    + "\nYou set the direction of the edit. Each direction is passed verbatim to the Editor as its "
+_DIRECTION_EVIDENCE_LEAD = (
+    "\nYou set the direction of the edit. Each direction is passed verbatim to the Editor as its "
     "instruction; make it specific enough for the Editor to realize it without choosing a new goal.\n\n"
     "## Structured training evidence\n"
+)
+DIRECTION_FEEDBACK_GUIDANCE = GENERALIZATION_GUIDANCE + "\n" + CONTROLLER_AUTHORITY_GUIDANCE + _DIRECTION_EVIDENCE_LEAD
+# The guidance for directions with no location and no action menu. It leaves out the shared rules
+# about a selected region, a semantic action and the action catalog, because this arm has none.
+WHOLE_DIRECTION_FEEDBACK_GUIDANCE = (
+    GENERALIZATION_GUIDANCE.partition(" Respect the selected semantic action")[0] + "\n" + _DIRECTION_EVIDENCE_LEAD
 )
 
 
@@ -406,6 +409,8 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
     # Selector for a verbatim component in a named-section rewrite; None uses selector_cls.
     verbatim_selector_cls: type[SectionedSelector[DirectionSlot]] | None = None
     controller_prompt = FREE_DIRECTION_PROMPT
+    # Text between the Controller prompt and the training evidence.
+    feedback_guidance = DIRECTION_FEEDBACK_GUIDANCE
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         """Configure the inherited strategy and require a level-1 verbalized Controller.
@@ -464,9 +469,10 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
 
         Returns:
             Region choice (the named sections joined by ``+`` at named-sections
-            scope, or ``whole_component`` at that scope), sampling record with the bounded direction menu, and the sampled
-            direction, or ``None`` when its entry has no reasoning
-            text (``direction_missing`` records this).
+            scope, or ``whole_component`` at that scope), sampling record with
+            the bounded direction menu, and the sampled direction, or ``None``
+            when its entry has no reasoning text (``direction_missing`` records
+            this).
 
         Raises:
             ValueError: Controller component selection is enabled.
@@ -489,7 +495,7 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             rng=self.rng,
             text_limits=self.text_limits,
         )
-        slot = selector.select(1, self.rng, candidate=view, feedback_summary=DIRECTION_FEEDBACK_GUIDANCE + traces)[0]
+        slot = selector.select(1, self.rng, candidate=view, feedback_summary=self.feedback_guidance + traces)[0]
         history = selector.history[-1]
         if history["fallback"]:
             raise MissingDirectionError(
@@ -540,7 +546,7 @@ class FreeDirectionReflectionLM(ThreeRoleReflectionLM):
             "version": FREE_DIRECTION_POLICY_VERSION,
             "factorization": self.controller_factorization,
             "menu_source": self.menu_source,
-            "prompt_sha256": prompt_sha256(self.controller_prompt, DIRECTION_FEEDBACK_GUIDANCE),
+            "prompt_sha256": prompt_sha256(self.controller_prompt, self.feedback_guidance),
         }
 
     def run_contract(self, candidate: Mapping[str, str]) -> dict[str, Any]:
@@ -660,9 +666,7 @@ class FreeDirectionRewriteReflectionLM(FreeDirectionReflectionLM):
             Factorization, policy version, menu source and prompt hash.
         """
         policy = super().controller_policy()
-        policy["prompt_sha256"] = prompt_sha256(
-            self.controller_prompt, VERBATIM_REWRITE_PROMPT, DIRECTION_FEEDBACK_GUIDANCE
-        )
+        policy["prompt_sha256"] = prompt_sha256(self.controller_prompt, VERBATIM_REWRITE_PROMPT, self.feedback_guidance)
         return policy
 
     def _reflect_operated(
@@ -865,13 +869,15 @@ class FreeDirectionWholeReflectionLM(FreeDirectionRewriteReflectionLM):
     say only what to change. The inherited tail draw picks one, and one vanilla
     GEPA instruction-proposal call with that direction rewrites the component.
     As in the ``vanilla`` arm, the returned text is kept whole and may have any
-    structure; only an unchanged text is dropped.
+    structure. An unchanged text and a text over the configured text limits are
+    dropped.
     """
 
     controller_factorization = "free_direction_whole"
     scope = WHOLE_COMPONENT_SCOPE
     selector_cls = VerbatimRewriteSelector
     controller_prompt = VERBATIM_REWRITE_PROMPT
+    feedback_guidance = WHOLE_DIRECTION_FEEDBACK_GUIDANCE
     execution_contract = WHOLE_REWRITE_EXECUTION_CONTRACT
     direction_suffixes = (VERBATIM_REWRITE_DIRECTION_SUFFIX,)
 

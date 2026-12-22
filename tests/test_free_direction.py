@@ -28,6 +28,7 @@ from gepa.proposer.reflective_mutation.free_direction import (
     REWRITE_DIRECTION_SUFFIX,
     VERBATIM_REWRITE_DIRECTION_SUFFIX,
     VERBATIM_REWRITE_PROMPT,
+    WHOLE_DIRECTION_FEEDBACK_GUIDANCE,
     FreeDirectionReflectionLM,
     FreeDirectionRewriteReflectionLM,
     FreeDirectionWholeReflectionLM,
@@ -556,6 +557,10 @@ def test_whole_controller_is_asked_for_no_location() -> None:
     assert "<section>" not in controller_prompt
     assert "Section inventory" not in controller_prompt
     assert re.findall(r"^- (\S+): ", controller_prompt, re.M) == ["d1", "d2", "d3"]
+    assert WHOLE_DIRECTION_FEEDBACK_GUIDANCE in controller_prompt
+    assert "hypothesis until evaluation supports it.\n" in WHOLE_DIRECTION_FEEDBACK_GUIDANCE
+    for other_arm_rule in ("selected region", "semantic action", "Manifestor", "catalog's"):
+        assert other_arm_rule not in controller_prompt
 
 
 def test_whole_editor_is_vanilla_plus_the_direction() -> None:
@@ -614,7 +619,7 @@ def test_whole_run_contract_names_the_whole_rewrite() -> None:
     contract = reflection.run_contract({"sys": PROMPT})
     assert contract["controller"]["factorization"] == "free_direction_whole"
     assert contract["controller"]["prompt_sha256"] == prompt_sha256(
-        VERBATIM_REWRITE_PROMPT, DIRECTION_FEEDBACK_GUIDANCE
+        VERBATIM_REWRITE_PROMPT, WHOLE_DIRECTION_FEEDBACK_GUIDANCE
     )
     assert contract["max_proposer_model_calls"] == 1
     assert contract["react_execution"]["scope"] == "whole_component"

@@ -272,6 +272,8 @@ def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
         # LiteLLM has no DeepInfra embedding route, so use DeepInfra's OpenAI-compatible API.
         name, _, api_key, api_base = litellm.get_llm_provider(model)
         route = {"model": name, "custom_llm_provider": "openai", "api_key": api_key, "api_base": api_base}
+        # Only for this route: other providers refuse these options or ignore them.
+        route |= {"encoding_format": "float", "max_retries": 3}
         # The OpenAI client adds these from OPENAI_ORG_ID and OPENAI_PROJECT_ID; keep them from DeepInfra.
         route["extra_headers"] = {"OpenAI-Organization": "", "OpenAI-Project": ""}
 
@@ -282,10 +284,7 @@ def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
             # Without a key LiteLLM falls back to OPENAI_API_KEY and sends it to DeepInfra.
             raise ValueError(f"set DEEPINFRA_API_KEY to use {model}")
         try:
-            # drop_params: some providers, such as Ollama and Gemini, do not take encoding_format.
-            response = litellm.embedding(
-                **route, input=[text], encoding_format="float", drop_params=True, num_retries=3
-            )
+            response = litellm.embedding(**route, input=[text])
         except openai.AuthenticationError:
             raise  # every other text would fail too
         except openai.APIError as error:  # the base class of LiteLLM's API errors

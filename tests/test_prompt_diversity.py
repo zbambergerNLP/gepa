@@ -353,6 +353,21 @@ def test_default_embedding_model_goes_to_deepinfra(monkeypatch):
     assert (seen["api_base"], seen["api_key"]) == ("https://api.deepinfra.com/v1/openai", "test-key")
     # The OpenAI client would otherwise send OPENAI_ORG_ID and OPENAI_PROJECT_ID to DeepInfra.
     assert seen["extra_headers"] == {"OpenAI-Organization": "", "OpenAI-Project": ""}
+    assert (seen["encoding_format"], seen["max_retries"]) == ("float", 3)
+
+
+def test_other_embedding_providers_get_only_the_model_and_the_text(monkeypatch):
+    # Providers differ in the options they take: Ollama takes no encoding_format, and Voyage rejects "float".
+    seen = {}
+
+    def fake_embedding(**kwargs):
+        seen.update(kwargs)
+        return type("R", (), {"data": [{"embedding": [1.0]}]})()
+
+    monkeypatch.setattr("litellm.embedding", fake_embedding)
+    pd.embedding_scorer("voyage/voyage-3.5").similarity(*_prompts(2))
+
+    assert seen == {"model": "voyage/voyage-3.5", "input": ["line 1"]}
 
 
 @pytest.mark.parametrize("bad", [["--window", "0"], ["--discount", "0"], ["--discount", "1.1"], ["--mmr", "2"]])

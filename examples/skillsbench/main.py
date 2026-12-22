@@ -1,7 +1,7 @@
 """Run SkillsBench through the shared GEPA/FOREST benchmark lifecycle.
 
-GEPA edits two components: the agent instruction and the ordered skill list
-that BenchFlow mounts at ``/skills``.
+GEPA edits one component: the agent instruction. The skill list is fixed: BenchFlow
+mounts each task's own skills at ``/skills``.
 """
 
 from __future__ import annotations
@@ -26,8 +26,6 @@ from examples.skillsbench.benchmark_settings import (
     HARNESS_VERSION,
     METRIC_NAME,
     SEED_INSTRUCTION,
-    SKILL_LIST_KIND,
-    SKILL_LIST_REFLECTION_PROMPT,
     SPLIT_FRACTIONS,
     SPLIT_POLICY,
     SPLIT_SEED,
@@ -35,10 +33,8 @@ from examples.skillsbench.benchmark_settings import (
 )
 from examples.skillsbench.shared_adapter import SharedSkillsBenchAdapter
 from gepa.adapters.skillsbench_adapter import SKILLSBENCH_COMMIT, SkillsBenchAdapter, SkillsBenchConfig
-from gepa.adapters.skillsbench_adapter.skillsbench_adapter import SKILLS_COMPONENT, TASK_SKILLS_TOKEN
-from gepa.strategies.document_template import VerbatimPromptTemplate
+from gepa.adapters.skillsbench_adapter.skillsbench_adapter import COMPONENT_NAME, TASK_SKILLS_TOKEN
 
-COMPONENT = "instruction"
 # BenchFlow's scripted agents: they run without a model and send no model requests.
 SCRIPTED_AGENTS = frozenset({"oracle", "nop"})
 DEEPINFRA_OPENAI_BASE = "https://api.deepinfra.com/v1/openai"
@@ -191,7 +187,7 @@ def check_deepinfra_agent(args: argparse.Namespace, models: BenchmarkModels) -> 
 
 
 def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> BenchmarkDefinition:
-    """Bind the pinned task list, the BenchFlow harness and both editable components."""
+    """Bind the pinned task list, the BenchFlow harness and the editable instruction."""
     if args.parallel_jobs < 1 or args.skills_budget_chars < 1:
         raise ValueError("--parallel-jobs and --skills-budget-chars must be positive")
     check_deepinfra_agent(args, models)
@@ -229,7 +225,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
     return BenchmarkDefinition(
         name="skillsbench",
         adapter=SharedSkillsBenchAdapter(adapter, [record for split in records.values() for record in split]),
-        seed_candidate={COMPONENT: structured_prompt(SEED_INSTRUCTION, family), SKILLS_COMPONENT: TASK_SKILLS_TOKEN},
+        seed_candidate={COMPONENT_NAME: structured_prompt(SEED_INSTRUCTION, family)},
         trainset=records["train"],
         valset=records["val"],
         testset=records["test"],
@@ -255,6 +251,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
             "max_trials_per_job": args.max_workers,
             "parallel_jobs": args.parallel_jobs,
             "max_cost_usd_per_job": args.max_cost_usd,
+            "fixed_skill_list": TASK_SKILLS_TOKEN,
             "skills_budget_chars": args.skills_budget_chars,
             "skill_loading": "name_and_description_listing_in_extra_instruction_files_at_/skills",
             "attempts_per_task_per_repetition": 1,
@@ -263,9 +260,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
         },
         metric_name=METRIC_NAME,
         test_repetitions=TEST_REPETITIONS,
-        component_kinds={COMPONENT: "system_prompt", SKILLS_COMPONENT: SKILL_LIST_KIND},
-        templates={SKILL_LIST_KIND: VerbatimPromptTemplate()},
-        reflection_prompt_templates={SKILLS_COMPONENT: SKILL_LIST_REFLECTION_PROMPT},
+        component_kinds={COMPONENT_NAME: "system_prompt"},
     )
 
 

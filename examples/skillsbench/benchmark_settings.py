@@ -35,28 +35,6 @@ EXCLUDED_TASKS = {
 }
 TEST_REPETITIONS = 3
 METRIC_NAME = "pass_at_1"
-SKILL_LIST_KIND = "skill_list"
-# The default reflection prompt asks for an instruction, so the skills component needs its own.
-SKILL_LIST_REFLECTION_PROMPT = """I gave an assistant the following list of skills to use for a task.
-Each line names one skill. `@task` stands for the task's own skills.
-```
-<curr_param>
-```
-
-The following are task inputs, the assistant's work and feedback on each task.
-`library_skills` lists every skill name you can use. `task_skills` lists the task's own skills.
-```
-<side_info>
-```
-
-Your task is to write a new skill list for the assistant.
-
-Write one skill name per line, in order of importance. Use only names from `library_skills`, or `@task`.
-The first word of each line is the skill name. Text after it on the same line is a comment.
-Do not write instructions, explanations or headings: lines that do not start with a skill name are ignored.
-Keep the list short. Each listed skill costs the assistant context.
-
-Provide the new skill list within ``` blocks."""
 SEED_INSTRUCTION = (
     "Solve the task in the sandbox. Read the task files before you change anything. "
     "Use a listed skill when it matches the task: read its SKILL.md first and follow it. "

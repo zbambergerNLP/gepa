@@ -4,31 +4,33 @@ This entrypoint runs [SkillsBench](https://github.com/benchflow-ai/skillsbench)
 through the shared GEPA/FOREST runner. BenchFlow runs each task with an agent
 in a local Docker sandbox and scores it with the task's own verifier.
 
-## Editable components
+## Editable component
 
-GEPA edits two components:
+GEPA edits one component:
 
 | Component | Kind | What it holds |
 | --- | --- | --- |
 | `instruction` | `system_prompt` | The agent instruction. BenchFlow adds it to the task prompt with `--extra-instruction`. |
-| `skills` | `skill_list` | The ordered list of skills the agent loads. One name per line. `@task` stands for the task's own skills. |
+
+The skill list is fixed to `@task`: each task keeps its own skills. The run
+contract records it in `runtime.fixed_skill_list`. A candidate with any other
+component stops with an error before a task runs. An earlier run that edited
+the skill list cannot resume with this version.
 
 Skill loading follows the pattern of Codex and Claude Code. The agent sees a
-listing of `- name: description (/skills/<name>/SKILL.md)` lines, in list
-order, within a character budget (8,000 by default). Each description is cut
-to 1,024 characters. When the budget is too small, a skill is listed by name
-and path only, and then a note says how many skills are not listed. The skill
-folders are mounted at `/skills`, and the
-agent reads a `SKILL.md` file only when it needs it. The skill files stay
-fixed; GEPA changes only which skills load and in which order. A skill from
-another task is labeled `name (from task)` in the results.
+listing of `- name: description (/skills/<name>/SKILL.md)` lines within a
+character budget (8,000 by default). Each description is cut to 1,024
+characters. When the budget is too small, a skill is listed by name and path
+only, and then a note says how many skills are not listed. The skill folders
+are mounted at `/skills`, and the agent reads a `SKILL.md` file only when it
+needs it.
 
 BenchFlow also links the skills into the agent's own skill folders. An agent
 that reads those folders can show a second skill listing that GEPA does not
 control.
 
-The seed is the instruction in `benchmark_settings.py` and the skill list
-`@task`, which is the SkillsBench "with skills" condition.
+The seed is the instruction in `benchmark_settings.py`. With the fixed skill
+list it is the SkillsBench "with skills" condition.
 
 ## Data and split
 
@@ -152,13 +154,13 @@ uv run python -m examples.skillsbench.main --mode baseline --agent oracle --test
 An optimization run (this calls paid models):
 
 ```bash
-OPENAI_API_KEY="$DEEPINFRA_API_KEY" uv run python -m examples.skillsbench.main --mode optimize --allow-api-calls --module-selector round_robin
+OPENAI_API_KEY="$DEEPINFRA_API_KEY" uv run python -m examples.skillsbench.main --mode optimize --allow-api-calls
 ```
 
 `--max-workers` sets the trials in one BenchFlow job. `--parallel-jobs` sets
-how many jobs run at the same time. Each distinct skill set runs as its own job.
-With `@task`, every task has its own skill set and runs as its own job, so
-`--parallel-jobs` sets the parallelism and `--max-workers` has almost no effect.
+how many jobs run at the same time. Every task has its own skill set and runs
+as its own job, so `--parallel-jobs` sets the parallelism and `--max-workers`
+has almost no effect.
 
 ## Metric
 

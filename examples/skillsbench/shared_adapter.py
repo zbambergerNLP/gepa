@@ -7,6 +7,7 @@ import statistics
 from typing import Any
 
 from gepa.adapters.skillsbench_adapter import SkillsBenchAdapter, SkillsBenchExecutionError
+from gepa.adapters.skillsbench_adapter.skillsbench_adapter import COMPONENT_NAME
 from gepa.core.adapter import EvaluationBatch, ProposalFn
 
 
@@ -31,6 +32,8 @@ class SharedSkillsBenchAdapter:
         self, batch: list[dict[str, Any]], candidate: dict[str, str], capture_traces: bool = False
     ) -> EvaluationBatch:
         """Run the adapter once per group of distinct tasks, in batch order."""
+        if set(candidate) != {COMPONENT_NAME}:
+            raise ValueError(f"SkillsBench candidates must contain only {COMPONENT_NAME!r}: {sorted(candidate)}")
         if any(self.records.get(record.get("id")) != record for record in batch):
             raise ValueError("SkillsBench task record drift.")
         if self.split is not None and any(record["split"] != self.split for record in batch):
@@ -75,7 +78,7 @@ class SharedSkillsBenchAdapter:
         )
 
     def make_reflective_dataset(self, candidate: dict, eval_batch: EvaluationBatch, components_to_update: list[str]):
-        """Use the adapter's reflection records for both components."""
+        """Use the adapter's reflection records."""
         return self.adapter.make_reflective_dataset(candidate, eval_batch, components_to_update)
 
     def summarize_evaluation(self, records: list[dict[str, Any]], evaluations: list[EvaluationBatch]) -> dict[str, Any]:

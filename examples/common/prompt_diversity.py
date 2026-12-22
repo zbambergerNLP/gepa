@@ -51,6 +51,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterable
@@ -264,6 +265,7 @@ def judge_scorer(model: str = JUDGE_MODEL, effort: str = JUDGE_EFFORT, judge: Ju
 def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
     """Cosine similarity of the prompt embeddings from a LiteLLM embedding model."""
     import litellm
+    import openai
 
     route: dict = {"model": model}
     if model.startswith("deepinfra/"):
@@ -272,12 +274,26 @@ def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
         route = {"model": name, "custom_llm_provider": "openai", "api_key": api_key, "api_base": api_base}
 
     @cache
-    def embed(text: str) -> list[float]:
-        response = litellm.embedding(**route, input=[text], encoding_format="float", num_retries=3)
+    def embed(text: str) -> list[float] | None:
+        if route.get("api_base") and not route["api_key"]:
+            # Without a key LiteLLM falls back to OPENAI_API_KEY and sends it to DeepInfra.
+            raise ValueError(f"set DEEPINFRA_API_KEY to use {model}")
+        try:
+            response = litellm.embedding(**route, input=[text], encoding_format="float", num_retries=3)
+        except openai.AuthenticationError:
+            raise  # every other text would fail too
+        except openai.APIError as error:  # the base class of LiteLLM's API errors
+            print(f"embedding failed: {error}", file=sys.stderr)
+            return None
         return response.data[0]["embedding"]
 
-    def similarity(a: Prompt, b: Prompt) -> float:
-        u, v = embed(a.text), embed(b.text)
+    lock = threading.Lock()  # one request at a time, so parallel jobs do not embed the same text twice
+
+    def similarity(a: Prompt, b: Prompt) -> float | None:
+        with lock:
+            u, v = embed(a.text), embed(b.text)
+        if not u or not v or not any(u) or not any(v):
+            return None
         cosine = sum(x * y for x, y in zip(u, v, strict=True)) / (math.hypot(*u) * math.hypot(*v))
         return min(1.0, max(0.0, cosine))
 

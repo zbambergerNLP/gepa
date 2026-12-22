@@ -1,6 +1,8 @@
 import json
+import time
 from pathlib import Path
 
+import litellm
 import pytest
 
 from examples.common import prompt_diversity as pd
@@ -353,3 +355,55 @@ def test_default_embedding_model_goes_to_deepinfra(monkeypatch):
 def test_main_rejects_values_out_of_range(tmp_path, bad):
     with pytest.raises(SystemExit):
         pd.main([str(tmp_path / "scores.jsonl"), str(tmp_path / "run"), "--report-only", *bad])
+
+
+def test_deepinfra_scorer_without_its_key_stops_before_a_request(monkeypatch):
+    # LiteLLM would otherwise send OPENAI_API_KEY to DeepInfra.
+    calls = []
+    monkeypatch.setattr("litellm.embedding", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.delenv("DEEPINFRA_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    scorer = pd.embedding_scorer()  # --report-only builds the scorer and needs no key
+
+    with pytest.raises(ValueError, match="DEEPINFRA_API_KEY"):
+        scorer.similarity(*_prompts(2))
+    assert calls == []
+
+
+def test_failed_embedding_leaves_only_its_own_pairs_without_a_score(tmp_path, monkeypatch):
+    def fake_embedding(*, model, input, **kwargs):
+        if input[0] == "line 1":
+            raise litellm.ContextWindowExceededError("too long", model, "openai")
+        return type("R", (), {"data": [{"embedding": [0.0] if input[0] == "line 2" else [1.0]}]})()
+
+    monkeypatch.setattr("litellm.embedding", fake_embedding)
+    prompts = _prompts(5)
+    scorer = pd.embedding_scorer("some/model")
+    path = tmp_path / "scores.jsonl"
+
+    assert pd.score_pairs({"r": prompts}, path, scorer) == 10
+    # Prompt 1 failed and prompt 2 has a zero vector; the pairs of 0, 3 and 4 have scores.
+    assert pd.load_scores(path, scorer.name) == {_pid(prompts, i, j): 1.0 for i, j in [(0, 3), (0, 4), (3, 4)]}
+
+
+def test_rejected_embedding_key_stops_the_run(tmp_path, monkeypatch):
+    def fake_embedding(*, model, **kwargs):
+        raise litellm.AuthenticationError("bad key", "openai", model)
+
+    monkeypatch.setattr("litellm.embedding", fake_embedding)
+    with pytest.raises(litellm.AuthenticationError):
+        pd.score_pairs({"r": _prompts(3)}, tmp_path / "scores.jsonl", pd.embedding_scorer("some/model"))
+
+
+def test_parallel_jobs_embed_each_text_once(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_embedding(*, input, **kwargs):
+        calls.append(input[0])
+        time.sleep(0.01)
+        return type("R", (), {"data": [{"embedding": [1.0]}]})()
+
+    monkeypatch.setattr("litellm.embedding", fake_embedding)
+    pd.score_pairs({"r": _prompts(8)}, tmp_path / "scores.jsonl", pd.embedding_scorer("some/model"), jobs=8)
+
+    assert sorted(calls) == [f"line {i}" for i in range(8)]

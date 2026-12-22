@@ -272,9 +272,12 @@ def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
         # LiteLLM has no DeepInfra embedding route, so use DeepInfra's OpenAI-compatible API.
         name, _, api_key, api_base = litellm.get_llm_provider(model)
         route = {"model": name, "custom_llm_provider": "openai", "api_key": api_key, "api_base": api_base}
+        # The OpenAI client adds these from OPENAI_ORG_ID and OPENAI_PROJECT_ID; keep them from DeepInfra.
+        route["extra_headers"] = {"OpenAI-Organization": "", "OpenAI-Project": ""}
 
     @cache
     def embed(text: str) -> list[float] | None:
+        """The embedding scaled to length 1, or None when it failed."""
         if route.get("api_base") and not route["api_key"]:
             # Without a key LiteLLM falls back to OPENAI_API_KEY and sends it to DeepInfra.
             raise ValueError(f"set DEEPINFRA_API_KEY to use {model}")
@@ -285,17 +288,24 @@ def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
         except openai.APIError as error:  # the base class of LiteLLM's API errors
             print(f"embedding failed: {error}", file=sys.stderr)
             return None
-        return response.data[0]["embedding"]
+        try:
+            vector = [float(x) for x in response.data[0]["embedding"]]
+        except (IndexError, KeyError, TypeError, ValueError):
+            vector = []
+        norm = math.hypot(*vector)
+        if norm == 0 or not math.isfinite(norm):
+            print("embedding failed: the response has no usable vector", file=sys.stderr)
+            return None
+        return [x / norm for x in vector]
 
     lock = threading.Lock()  # one request at a time, so parallel jobs do not embed the same text twice
 
     def similarity(a: Prompt, b: Prompt) -> float | None:
         with lock:
             u, v = embed(a.text), embed(b.text)
-        if not u or not v or not any(u) or not any(v):
+        if u is None or v is None or len(u) != len(v):
             return None
-        cosine = sum(x * y for x, y in zip(u, v, strict=True)) / (math.hypot(*u) * math.hypot(*v))
-        return min(1.0, max(0.0, cosine))
+        return min(1.0, max(0.0, sum(x * y for x, y in zip(u, v, strict=True))))
 
     return Scorer(f"embedding:{model}", similarity)
 

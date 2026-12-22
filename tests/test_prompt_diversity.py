@@ -349,6 +349,8 @@ def test_default_embedding_model_goes_to_deepinfra(monkeypatch):
 
     assert (seen["model"], seen["custom_llm_provider"]) == ("Qwen/Qwen3-Embedding-8B", "openai")
     assert (seen["api_base"], seen["api_key"]) == ("https://api.deepinfra.com/v1/openai", "test-key")
+    # The OpenAI client would otherwise send OPENAI_ORG_ID and OPENAI_PROJECT_ID to DeepInfra.
+    assert seen["extra_headers"] == {"OpenAI-Organization": "", "OpenAI-Project": ""}
 
 
 @pytest.mark.parametrize("bad", [["--window", "0"], ["--discount", "0"], ["--discount", "1.1"], ["--mmr", "2"]])
@@ -407,3 +409,21 @@ def test_parallel_jobs_embed_each_text_once(tmp_path, monkeypatch):
     pd.score_pairs({"r": _prompts(8)}, tmp_path / "scores.jsonl", pd.embedding_scorer("some/model"), jobs=8)
 
     assert sorted(calls) == [f"line {i}" for i in range(8)]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [None, [], [{}], [{"embedding": []}], [{"embedding": [None, 1.0]}], [{"embedding": [float("nan"), 1.0]}]]
+    + [[{"embedding": [float("inf"), 1.0]}], [{"embedding": [1.0]}]],
+)
+def test_response_without_a_usable_vector_is_a_failed_embedding(tmp_path, monkeypatch, data):
+    def fake_embedding(*, input, **kwargs):
+        return type("R", (), {"data": data if input[0] == "line 1" else [{"embedding": [1.0, 0.0]}]})()
+
+    monkeypatch.setattr("litellm.embedding", fake_embedding)
+    prompts = _prompts(3)
+    scorer = pd.embedding_scorer("some/model")
+    path = tmp_path / "scores.jsonl"
+
+    assert pd.score_pairs({"r": prompts}, path, scorer) == 3
+    assert pd.load_scores(path, scorer.name) == {_pid(prompts, 0, 2): 1.0}

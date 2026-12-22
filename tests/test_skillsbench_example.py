@@ -77,14 +77,13 @@ def test_split_is_fixed_disjoint_and_complete():
     assert skillsbench.split_tasks(list(reversed(ids))) == splits
 
 
-def test_definition_has_both_components_and_only_real_tasks(harness):
+def test_definition_edits_only_the_instruction_and_has_only_real_tasks(harness):
     build, _ = harness
     definition = build()
     validate_definition(definition)
-    assert definition.seed_candidate["skills"] == "@task"
-    assert "instruction" in definition.seed_candidate
-    assert definition.component_kinds == {"instruction": "system_prompt", "skills": "skill_list"}
-    assert "skill_list" in definition.templates
+    assert set(definition.seed_candidate) == {"instruction"}
+    assert definition.component_kinds == {"instruction": "system_prompt"}
+    assert definition.runtime["fixed_skill_list"] == "@task"
     records = definition.trainset + definition.valset + definition.testset
     assert sorted(r["task_id"] for r in records) == list("abcde")
     assert definition.source["splits"] == skillsbench.split_tasks(list("abcde"))
@@ -370,8 +369,39 @@ def test_summary_reports_mean_over_repetitions(harness):
         definition.adapter.summarize_evaluation(records, [EvaluationBatch(outputs=ids[::-1] + [{}], scores=[1.0])])
 
 
+@pytest.mark.parametrize(
+    "candidate",
+    [{}, {"skills": "@task"}, {"instruction": "Work.", "skills": "@task"}, {"instruction": "Work.", "extra": "x"}],
+)
+def test_candidate_with_other_keys_stops_before_a_task_runs(harness, candidate):
+    build, bench = harness
+    definition = build()
+    with pytest.raises(ValueError, match="must contain only 'instruction'"):
+        definition.adapter.evaluate([definition.trainset[0]], candidate)
+    assert bench.commands == []
+
+
+@pytest.mark.parametrize("condition", ["vanilla", "react_v2"])
+def test_run_optimizes_only_the_instruction_and_records_the_fixed_skills(harness, monkeypatch, condition):
+    build, _ = harness
+    seen = {}
+
+    def capture(**kwargs):
+        seen.update(kwargs)
+        raise _StopOptimizeError
+
+    monkeypatch.setattr(benchmark_runner, "optimize", capture)
+    with pytest.raises(_StopOptimizeError):
+        skillsbench.main([*build.argv, "--mode", "optimize", "--condition", condition, "--max-metric-calls", "10"])
+    assert set(seen["seed_candidate"]) == {"instruction"}
+    assert seen["reflection_prompt_template"] is None
+    contract = json.loads((Path(build.argv[1]) / condition / "benchmark-run-contract.json").read_text())
+    assert contract["identity"]["runtime"]["fixed_skill_list"] == "@task"
+    assert contract["optimizer"]["component_kinds"] == {"instruction": "system_prompt"}
+
+
 @pytest.mark.parametrize("level", [1, 2])
-def test_forest_strategy_accepts_the_seed_with_its_skill_list(harness, level):
+def test_forest_strategy_accepts_the_seed(harness, level):
     build, _ = harness
     definition = build()
     strategy, _ = build_react_v2_strategy(
@@ -386,7 +416,6 @@ def test_forest_strategy_accepts_the_seed_with_its_skill_list(harness, level):
         rng=random.Random(0),
     )
     strategy.validate_candidate(definition.seed_candidate)
-    strategy.validate_candidate({**definition.seed_candidate, "skills": "- gamma\n- alpha"})
 
 
 def test_bench_model_maps_only_deepinfra_routes():
@@ -512,9 +541,17 @@ def test_level_one_react_v2_control_gets_its_own_run_directory(harness, monkeypa
         "react_v2_counterfactual",
     ],
 )
-def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch, condition):
+def test_only_forest_conditions_skip_the_benchmark_reflection_prompt(harness, monkeypatch, condition):
+    """The runner passes a benchmark's own reflection prompt to every condition that does not write its own."""
     build, _ = harness
     seen = {}
+    template = {"instruction": "Rewrite <curr_param> after reading <side_info>."}
+    build_benchmark = skillsbench.build_benchmark
+    monkeypatch.setattr(
+        skillsbench,
+        "build_benchmark",
+        lambda args, models: replace(build_benchmark(args, models), reflection_prompt_templates=template),
+    )
 
     def capture(**kwargs):
         seen.update(kwargs)
@@ -526,10 +563,7 @@ def test_only_forest_conditions_skip_the_skill_list_prompt(harness, monkeypatch,
     contract = next((Path(build.argv[1]) / condition).glob("benchmark-run-contract.json")).read_text()
     if condition in {"vanilla", "counterfactual", "react_v2_free_vs_rewrite"}:
         # The whole-document rewrite arm renders vanilla's prompt, so it gets the same template.
-        template = seen["reflection_prompt_template"]
-        assert set(template) == {"skills"}
-        assert "<curr_param>" in template["skills"] and "<side_info>" in template["skills"]
-        assert "library_skills" in template["skills"]
+        assert seen["reflection_prompt_template"] == template
         assert "reflection_prompt_templates" in contract
         assert ("custom_direction_sha256" in contract) == (condition == "counterfactual")
     else:

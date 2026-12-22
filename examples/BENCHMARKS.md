@@ -27,7 +27,7 @@ for model calls, Tau's simulator/judge and the optional Jev controller.
 | [AppWorld](appworld/README.md) | `examples.appworld.main` | Published ReAct code-agent pattern and official state evaluator | System prompt |
 | [Tau banking knowledge](taubench/README.md) | `examples.taubench.main` | Official text agent, user simulator, BM25 tools and reward evaluator | Agent system prompt |
 | [SWE-bench Live](swebench_live/README.md) | `examples.swebench_live.main` | Live-recommended SWE-agent fork, pinned default configuration, Apptainer execution and official grader | Upstream agent system template |
-| [SkillsBench](skillsbench/README.md) | `examples.skillsbench.main` | BenchFlow 0.10.5 `bench eval run`, OpenHands agent, local Docker; 87 pinned tasks, 195 skills | Agent instruction and ordered skill list |
+| [SkillsBench](skillsbench/README.md) | `examples.skillsbench.main` | BenchFlow 0.10.5 `bench eval run`, OpenHands agent, local Docker; 87 pinned tasks, 195 skills | Agent instruction |
 
 For the original Della entrypoints, the default **solver** is `hosted_vllm/Qwen/Qwen3.8-27B`; the default **proposer**
 is `hosted_vllm/deepseek-ai/DeepSeek-V4.1-Flash`. Exact checkpoint revisions,

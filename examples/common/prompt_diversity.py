@@ -282,7 +282,10 @@ def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
             # Without a key LiteLLM falls back to OPENAI_API_KEY and sends it to DeepInfra.
             raise ValueError(f"set DEEPINFRA_API_KEY to use {model}")
         try:
-            response = litellm.embedding(**route, input=[text], encoding_format="float", num_retries=3)
+            # drop_params: some providers, such as Ollama and Gemini, do not take encoding_format.
+            response = litellm.embedding(
+                **route, input=[text], encoding_format="float", drop_params=True, num_retries=3
+            )
         except openai.AuthenticationError:
             raise  # every other text would fail too
         except openai.APIError as error:  # the base class of LiteLLM's API errors

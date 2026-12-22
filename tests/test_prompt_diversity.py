@@ -1,5 +1,7 @@
 import json
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import litellm
@@ -427,3 +429,33 @@ def test_response_without_a_usable_vector_is_a_failed_embedding(tmp_path, monkey
 
     assert pd.score_pairs({"r": prompts}, path, scorer) == 3
     assert pd.load_scores(path, scorer.name) == {_pid(prompts, 0, 2): 1.0}
+
+
+def test_provider_that_does_not_take_encoding_format_gets_the_request(monkeypatch):
+    # A real LiteLLM call: LiteLLM refuses a parameter that Ollama does not support, before it sends a request.
+    requests = []
+
+    class Ollama(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = json.dumps({"embeddings": [[3.0, 4.0]], "prompt_eval_count": 1}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Ollama) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        monkeypatch.setenv("OLLAMA_API_BASE", f"http://127.0.0.1:{server.server_port}")
+        try:
+            similarity = pd.embedding_scorer("ollama/nomic-embed-text").similarity(*_prompts(2))
+        finally:
+            server.shutdown()
+            thread.join()
+    assert similarity == pytest.approx(1.0)
+    # LiteLLM also asks Ollama for model details; only embedding requests have an input.
+    assert [request["input"] for request in requests if "input" in request] == [["line 0"], ["line 1"]]

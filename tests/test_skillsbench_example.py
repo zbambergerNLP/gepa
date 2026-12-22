@@ -545,12 +545,12 @@ def test_only_forest_conditions_skip_the_benchmark_reflection_prompt(harness, mo
     """The runner passes a benchmark's own reflection prompt to every condition that does not write its own."""
     build, _ = harness
     seen = {}
-    template = {"instruction": "Rewrite <curr_param> after reading <side_info>."}
+    expected = {"instruction": "Rewrite <curr_param> after reading <side_info>."}
     build_benchmark = skillsbench.build_benchmark
     monkeypatch.setattr(
         skillsbench,
         "build_benchmark",
-        lambda args, models: replace(build_benchmark(args, models), reflection_prompt_templates=template),
+        lambda args, models: replace(build_benchmark(args, models), reflection_prompt_templates=expected),
     )
 
     def capture(**kwargs):
@@ -563,7 +563,8 @@ def test_only_forest_conditions_skip_the_benchmark_reflection_prompt(harness, mo
     contract = next((Path(build.argv[1]) / condition).glob("benchmark-run-contract.json")).read_text()
     if condition in {"vanilla", "counterfactual", "react_v2_free_vs_rewrite"}:
         # The whole-document rewrite arm renders vanilla's prompt, so it gets the same template.
-        assert seen["reflection_prompt_template"] == template
+        template = seen["reflection_prompt_template"]
+        assert template == expected
         assert "reflection_prompt_templates" in contract
         assert ("custom_direction_sha256" in contract) == (condition == "counterfactual")
     else:

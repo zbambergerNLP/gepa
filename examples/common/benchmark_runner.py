@@ -86,7 +86,7 @@ from gepa.strategies.forest_constants import (
     SOLVER_ROLE,
 )
 from gepa.strategies.intervention import SEMANTIC_ACTIONS, StatelessActionConstraint
-from gepa.utils.stop_condition import MaxCandidateProposalsStopper
+from gepa.utils.stop_condition import MaxCandidateProposalsStopper, NoImprovementStopper
 
 RUN_CONTRACT_FILENAME = "benchmark-run-contract.json"
 # Level-1 FOREST arms whose Controller menu replaces the fixed catalog.
@@ -149,6 +149,12 @@ def build_parser(
     add_variant_arguments(parser)
     parser.add_argument("--mode", choices=("optimize", "pilot", "optimizer-pilot", "baseline"), default="optimize")
     parser.add_argument("--max-metric-calls", type=int, default=DEFAULT_MAX_METRIC_CALLS)
+    parser.add_argument(
+        "--early-stopping-patience",
+        type=int,
+        help="Stop after this many optimizer iterations in a row without a better validation score; the metric-call "
+        "budget still applies. A resumed run starts the count again. optimizer-pilot ignores it",
+    )
     parser.add_argument("--reflection-minibatch-size", type=int, default=DEFAULT_REFLECTION_MINIBATCH_SIZE)
     parser.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -602,6 +608,7 @@ def _run_condition_locked(
     selection_set = trainset if pilot else definition.valset
     batch_size = min(args.reflection_minibatch_size, len(trainset))
     budget = optimizer_budget(args, definition.max_candidate_proposals)
+    patience = None if pilot else args.early_stopping_patience
     proposer_identity_kwargs = deepcopy(models.proposer_kwargs)
     if definition.runtime.get("task_continuation") and "api_base" in proposer_identity_kwargs:
         proposer_identity_kwargs["api_base"] = stable_api_base_identity(proposer_identity_kwargs["api_base"])
@@ -629,6 +636,8 @@ def _run_condition_locked(
         "optimizer": {
             **settings,
             **budget,
+            # Only a run with early stopping records it, so other contracts keep their digest.
+            **({"early_stopping_patience": patience} if patience is not None else {}),
             "reflection_minibatch_size": batch_size,
             "skip_perfect_score": not pilot,
             "seed": args.seed,
@@ -736,6 +745,8 @@ def _run_condition_locked(
             if budget["max_optimizer_iterations"] is not None
             else []
         )
+        if patience is not None:
+            stoppers.append(NoImprovementStopper(patience))
         if adapter.windows:
             stoppers.append(lambda _state: pause_due())
         result = optimize(
@@ -850,6 +861,7 @@ def run_cli(
     args = parser.parse_args(argv)
     for key in (
         "max_metric_calls",
+        "early_stopping_patience",
         "reflection_minibatch_size",
         "max_workers",
         "pilot_size",

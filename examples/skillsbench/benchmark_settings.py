@@ -34,6 +34,8 @@ EXCLUDED_TASKS = {
     ),
 }
 TEST_REPETITIONS = 3
+# Optimizer iterations without a better validation score before an arm stops.
+DEFAULT_EARLY_STOPPING_PATIENCE = 10
 METRIC_NAME = "pass_at_1"
 SEED_INSTRUCTION = (
     "Solve the task in the sandbox. Read the task files before you change anything. "

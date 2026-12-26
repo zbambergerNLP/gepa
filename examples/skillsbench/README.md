@@ -157,6 +157,12 @@ An optimization run (this calls paid models):
 OPENAI_API_KEY="$DEEPINFRA_API_KEY" uv run python -m examples.skillsbench.main --mode optimize --allow-api-calls
 ```
 
+The optimizer stops at the first of two limits: the compute budget
+(`--max-metric-calls`), or 10 iterations in a row without a better validation
+score (`--early-stopping-patience`). So two conditions can use a different
+number of metric calls. A resumed run starts the iteration count again, so it
+can stop later than an uninterrupted run, but not after the budget.
+
 `--max-workers` sets the trials in one BenchFlow job. `--parallel-jobs` sets
 how many jobs run at the same time. Every task has its own skill set and runs
 as its own job, so `--parallel-jobs` sets the parallelism and `--max-workers`

@@ -157,6 +157,51 @@ def test_real_optimizer_freezes_validation_winner_and_reuses_evidence(tmp_path, 
         runner.run_cli(**kwargs)
 
 
+def run_vanilla(root, monkeypatch, instructions, *extra):
+    benchmark = definition(root)
+    prompt = structured_prompt(instructions, template_family="alibaba")
+    monkeypatch.setattr(runner, "LM", lambda *args, **kwargs: lambda messages: f"```\n{prompt}\n```")
+    argv = ["--run-dir", str(root), "--condition", "vanilla", "--max-metric-calls", "40"]
+    argv += ["--reflection-minibatch-size", "1", *extra]
+    runner.run_cli(
+        benchmark_name="local",
+        build_benchmark=lambda args, models: benchmark,
+        add_arguments=lambda parser: None,
+        argv=argv,
+    )
+    winner = json.loads((root / "vanilla" / "summary.json").read_text())["winner"]
+    contract = json.loads(next(root.rglob("benchmark-run-contract.json")).read_text())
+    return winner, contract
+
+
+def test_early_stopping_ends_a_flat_run_before_the_metric_call_budget(tmp_path, monkeypatch):
+    full, full_contract = run_vanilla(tmp_path / "full", monkeypatch, "Use other instructions.")
+    early, early_contract = run_vanilla(
+        tmp_path / "early", monkeypatch, "Use other instructions.", "--early-stopping-patience", "3"
+    )
+    assert full["total_metric_calls"] >= 40
+    assert early["total_metric_calls"] < 40
+    assert "early_stopping_patience" not in full_contract["optimizer"]
+    assert early_contract["optimizer"]["early_stopping_patience"] == 3
+
+
+def test_early_stopping_keeps_the_improved_winner(tmp_path, monkeypatch):
+    winner, _ = run_vanilla(tmp_path, monkeypatch, "Use improved instructions.", "--early-stopping-patience", "2")
+    assert winner["validation_score"] == 1.0
+    assert winner["total_metric_calls"] < 40
+
+
+def test_early_stopping_patience_must_be_positive(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        runner.run_cli(
+            benchmark_name="local",
+            build_benchmark=lambda args, models: definition(tmp_path),
+            add_arguments=lambda parser: None,
+            argv=["--run-dir", str(tmp_path), "--early-stopping-patience", "0"],
+        )
+    assert "--early-stopping-patience must be positive" in capsys.readouterr().err
+
+
 def test_shared_baseline_is_evaluated_once_across_run_directories(tmp_path):
     benchmark = definition(tmp_path)
     identity = {"model": "same", "data": "same"}

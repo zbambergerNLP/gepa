@@ -285,6 +285,12 @@ def test_other_benchmarks_keep_the_qwen_and_old_deepseek_defaults(benchmark):
     add_arguments = importlib.import_module(f"examples.{benchmark}.main").add_arguments
     args = build_parser(benchmark, add_arguments).parse_args([])
     assert (args.model, args.reflection_model) == (QWEN3_8_27B_MODEL, DEEPSEEK_V4_1_FLASH_MODEL)
+    assert args.early_stopping_patience is None
+
+
+def test_skillsbench_turns_early_stopping_on_by_default():
+    args = build_parser("skillsbench", skillsbench.add_arguments).parse_args([])
+    assert args.early_stopping_patience == 10
 
 
 def test_api_profile_accepts_the_skillsbench_default_pair(tmp_path, monkeypatch):

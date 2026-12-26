@@ -20,6 +20,7 @@ from examples.common.benchmark_types import BenchmarkDefinition, BenchmarkModels
 from examples.common.experiment_models import DEEPSEEK_V4_1_FLASH_1214_MODEL
 from examples.common.react_v2 import resolve_template_family, structured_prompt
 from examples.skillsbench.benchmark_settings import (
+    DEFAULT_EARLY_STOPPING_PATIENCE,
     DEFAULT_MODEL,
     DEFAULT_SKILLSBENCH_ROOT,
     EXCLUDED_TASKS,
@@ -53,7 +54,11 @@ AGENT_SAMPLING = "provider defaults: BenchFlow sends the agent no temperature, t
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the BenchFlow agent, sandbox and SkillsBench checkout settings."""
-    parser.set_defaults(model=DEFAULT_MODEL, reflection_model=DEFAULT_MODEL)
+    parser.set_defaults(
+        model=DEFAULT_MODEL,
+        reflection_model=DEFAULT_MODEL,
+        early_stopping_patience=DEFAULT_EARLY_STOPPING_PATIENCE,
+    )
     parser.add_argument("--skillsbench-root", type=Path, default=DEFAULT_SKILLSBENCH_ROOT)
     parser.add_argument(
         "--agent",

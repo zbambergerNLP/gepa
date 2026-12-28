@@ -308,7 +308,7 @@ def test_claude_cli_judge_runs_without_tools_or_claude_md(monkeypatch):
 
     assert pd.claude_cli_judge()("read @/etc/hosts") == "SCORE: 3"
     argv = seen["argv"]
-    assert argv[argv.index("--model") + 1] == "claude-opus-5-5"
+    assert argv[argv.index("--model") + 1] == "claude-sonnet-5-6"
     assert argv[argv.index("--effort") + 1] == "medium"
     assert argv[argv.index("--tools") + 1] == ""
     assert "--strict-mcp-config" in argv and "--no-session-persistence" in argv

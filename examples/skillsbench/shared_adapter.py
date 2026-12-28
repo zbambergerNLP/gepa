@@ -11,6 +11,16 @@ from gepa.adapters.skillsbench_adapter.skillsbench_adapter import COMPONENT_NAME
 from gepa.core.adapter import EvaluationBatch, ProposalFn
 
 
+def describe_failure(trajectory: dict[str, Any]) -> str:
+    """Return the task, the failed tests and the agent trace of one failed attempt."""
+    error = f"Error: {trajectory['error']}\n\n" if trajectory["error"] else ""
+    tests = "\n".join(f"- {test}" for test in trajectory["failed_tests"]) or "none reported"
+    return (
+        f"Task:\n{trajectory['task_prompt']}\n\n{error}"
+        f"Failed tests:\n{tests}\n\nAgent trace:\n{trajectory['agent_trace'] or 'none'}"
+    )
+
+
 class SharedSkillsBenchAdapter:
     """Check records and splits, and add record fields to each BenchFlow result."""
 

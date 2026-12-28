@@ -262,8 +262,8 @@ def judge_scorer(model: str = JUDGE_MODEL, effort: str = JUDGE_EFFORT, judge: Ju
     return Scorer(f"judge:{model}:{effort}:{_digest(judge_prompt(blank, blank))}", similarity)
 
 
-def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
-    """Cosine similarity of the prompt embeddings from a LiteLLM embedding model."""
+def embedder(model: str = EMBEDDING_MODEL) -> Callable[[str], list[float] | None]:
+    """Return a function that embeds one text with a LiteLLM embedding model."""
     import litellm
     import openai
 
@@ -277,7 +277,6 @@ def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
         # The OpenAI client adds these from OPENAI_ORG_ID and OPENAI_PROJECT_ID; keep them from DeepInfra.
         route["extra_headers"] = {"OpenAI-Organization": "", "OpenAI-Project": ""}
 
-    @cache
     def embed(text: str) -> list[float] | None:
         """The embedding scaled to length 1, or None when it failed."""
         if route.get("api_base") and not route["api_key"]:
@@ -300,6 +299,12 @@ def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
             return None
         return [x / norm for x in vector]
 
+    return embed
+
+
+def embedding_scorer(model: str = EMBEDDING_MODEL) -> Scorer:
+    """Cosine similarity of the prompt embeddings from a LiteLLM embedding model."""
+    embed = cache(embedder(model))
     lock = threading.Lock()  # one request at a time, so parallel jobs do not embed the same text twice
 
     def similarity(a: Prompt, b: Prompt) -> float | None:

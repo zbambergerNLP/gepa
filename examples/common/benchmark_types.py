@@ -53,6 +53,8 @@ class BenchmarkDefinition:
     templates: dict[str, DocumentTemplate] = field(default_factory=dict)
     # Per-component reflection prompts for every condition except the FOREST strategies.
     reflection_prompt_templates: dict[str, str] = field(default_factory=dict)
+    # Text of one failed trajectory, from which the clustered_minibatches condition names the cause.
+    describe_failure: Callable[[dict[str, Any]], str] | None = None
 
 
 BenchmarkBuilder = Callable[[Namespace, BenchmarkModels], BenchmarkDefinition]

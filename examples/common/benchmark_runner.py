@@ -38,6 +38,11 @@ from examples.common.benchmark_variants import (
     selected_conditions,
     variant_settings,
 )
+from examples.common.clustered_minibatches import (
+    CLUSTERED_MINIBATCH_SIZE,
+    ClusteredFailureBatchSampler,
+    clustered_minibatch_policy,
+)
 from examples.common.continuation import PAUSED_EXIT_CODE, POLICY, AllocationPause, TaskWindows, check_pause, pause_due
 from examples.common.experiment_models import (
     DEFAULT_PROPOSER_MODEL,
@@ -607,6 +612,14 @@ def _run_condition_locked(
     trainset = definition.trainset[: args.pilot_size] if pilot else definition.trainset
     selection_set = trainset if pilot else definition.valset
     batch_size = min(args.reflection_minibatch_size, len(trainset))
+    if condition == "clustered_minibatches":
+        if batch_size != CLUSTERED_MINIBATCH_SIZE:
+            raise ValueError(
+                f"clustered_minibatches needs --reflection-minibatch-size {CLUSTERED_MINIBATCH_SIZE} "
+                f"and at least {CLUSTERED_MINIBATCH_SIZE} training tasks (--pilot-size in a pilot); got {batch_size}"
+            )
+        if definition.describe_failure is None:
+            raise ValueError(f"{definition.name} does not define describe_failure, which clustered_minibatches needs")
     budget = optimizer_budget(args, definition.max_candidate_proposals)
     patience = None if pilot else args.early_stopping_patience
     proposer_identity_kwargs = deepcopy(models.proposer_kwargs)
@@ -656,6 +669,11 @@ def _run_condition_locked(
             **(
                 {"counterfactual_policy": counterfactual_policy_contract(custom_templates=bool(reflection_templates))}
                 if condition == "counterfactual"
+                else {}
+            ),
+            **(
+                {"clustered_minibatch_policy": clustered_minibatch_policy()}
+                if condition == "clustered_minibatches"
                 else {}
             ),
             **({"reflection_prompt_templates": reflection_templates} if reflection_templates else {}),
@@ -740,6 +758,14 @@ def _run_condition_locked(
         callbacks = [cast(GEPACallback, pilot_observer)] if pilot_observer is not None else []
         if adapter.windows:
             callbacks.append(cast(GEPACallback, adapter.windows))
+        batch_sampler = IndependentEpochShuffledBatchSampler(minibatch_size=batch_size, seed=args.seed)
+        if condition == "clustered_minibatches":
+            batch_sampler = ClusteredFailureBatchSampler(
+                seed=args.seed,
+                lm=LM(models.proposer_model, **{**proposer_kwargs, "response_journal_namespace": "failure-causes"}),
+                describe_failure=cast(Callable[[dict[str, Any]], str], definition.describe_failure),
+            )
+            callbacks.append(cast(GEPACallback, batch_sampler))
         stoppers = (
             [MaxCandidateProposalsStopper(budget["max_optimizer_iterations"])]
             if budget["max_optimizer_iterations"] is not None
@@ -762,7 +788,7 @@ def _run_condition_locked(
             candidate_selection_strategy=settings["candidate_selection"],
             frontier_type=settings["frontier_type"],
             module_selector=settings["module_selector"],
-            batch_sampler=IndependentEpochShuffledBatchSampler(minibatch_size=batch_size, seed=args.seed),
+            batch_sampler=batch_sampler,
             sampling_strategy=sampling,
             selection_strategy=selection,
             acceptance_criterion=settings["acceptance"],

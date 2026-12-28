@@ -32,7 +32,7 @@ from examples.skillsbench.benchmark_settings import (
     SPLIT_SEED,
     TEST_REPETITIONS,
 )
-from examples.skillsbench.shared_adapter import SharedSkillsBenchAdapter
+from examples.skillsbench.shared_adapter import SharedSkillsBenchAdapter, describe_failure
 from gepa.adapters.skillsbench_adapter import SKILLSBENCH_COMMIT, SkillsBenchAdapter, SkillsBenchConfig
 from gepa.adapters.skillsbench_adapter.skillsbench_adapter import COMPONENT_NAME, TASK_SKILLS_TOKEN
 
@@ -229,6 +229,7 @@ def build_benchmark(args: argparse.Namespace, models: BenchmarkModels) -> Benchm
     family = resolve_template_family(args.template_family, models.solver_model)
     return BenchmarkDefinition(
         name="skillsbench",
+        describe_failure=describe_failure,
         adapter=SharedSkillsBenchAdapter(adapter, [record for split in records.values() for record in split]),
         seed_candidate={COMPONENT_NAME: structured_prompt(SEED_INSTRUCTION, family)},
         trainset=records["train"],

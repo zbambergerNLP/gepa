@@ -152,11 +152,12 @@ def test_evaluations_are_paired_in_order_and_a_shared_evaluation_counts_once():
 
 
 def test_similar_causes_share_a_cluster_and_different_ones_do_not():
-    vectors = {"a": [1.0, 0.0], "b": [0.8, 0.6], "c": [0.0, 1.0]}
+    # "d" is close to the center of "a" and "b", but not to "a" alone.
+    vectors = {"a": [1.0, 0.0], "b": [0.8, 0.6], "c": [0.0, 1.0], "d": [0.6, 0.8]}
     target = sampler(embed=vectors.__getitem__)
-    report(target, [("t0", "a"), ("t1", "b"), ("t2", "c")])
+    report(target, [("t0", "a"), ("t1", "b"), ("t3", "d"), ("t2", "c")])
     draw(target, 0)
-    assert [[cause for _, cause in cluster["failures"]] for cluster in target.clusters] == [["a", "b"], ["c"]]
+    assert [[cause for _, cause in cluster["failures"]] for cluster in target.clusters] == [["a", "b", "d"], ["c"]]
 
 
 def test_a_failure_without_a_cause_is_left_out_and_a_failed_embedding_stops_the_run():

@@ -620,6 +620,8 @@ def _run_condition_locked(
             )
         if definition.describe_failure is None:
             raise ValueError(f"{definition.name} does not define describe_failure, which clustered_minibatches needs")
+        if not os.environ.get("DEEPINFRA_API_KEY"):
+            raise ValueError("set DEEPINFRA_API_KEY: clustered_minibatches embeds the failure causes with DeepInfra")
     budget = optimizer_budget(args, definition.max_candidate_proposals)
     patience = None if pilot else args.early_stopping_patience
     proposer_identity_kwargs = deepcopy(models.proposer_kwargs)

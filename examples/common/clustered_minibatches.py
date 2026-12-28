@@ -24,7 +24,7 @@ from gepa.core.callbacks import EvaluationEndEvent, EvaluationStartEvent
 from gepa.core.data_loader import DataLoader
 from gepa.core.state import GEPAState
 from gepa.lm import LM
-from gepa.response_journal import response_journal_scope
+from gepa.response_journal import canonical_request_digest, response_journal_scope
 from gepa.strategies.batch_sampler import IndependentEpochShuffledBatchSampler
 
 logger = logging.getLogger(__name__)
@@ -123,24 +123,39 @@ class ClusteredFailureBatchSampler(IndependentEpochShuffledBatchSampler[Any, dic
                     self.unnamed.append((str(record["id"]), self.describe_failure(trajectory)))
         self.finished = []
 
+    def _embed_cause(self, scope: str, index: int, cause: str) -> list[float] | None:
+        """Embed a cause, or read its vector from the response journal when an interrupted iteration resumes."""
+        journal = getattr(self.lm, "_response_journal", None)
+        if journal is None:
+            return self.embed(cause)
+        digest = canonical_request_digest({"model": EMBEDDING_MODEL, "input": cause})
+        recorded = journal.load(scope, index, digest)
+        if recorded is not None:
+            return recorded["vector"]
+        vector = self.embed(cause)
+        if vector is not None:
+            usage = {"cost": 0.0, "tokens_in": 0, "tokens_out": 0}
+            journal.store(scope, index, digest, {"vector": vector, "usage": usage})
+        return vector
+
     def _name_and_cluster(self, scope: str) -> None:
         """Write and embed the cause of each new failure, then add the failure to a cluster.
 
         Args:
-            scope: Response-journal scope. An interrupted iteration reads the same causes again on resume.
+            scope: Response-journal scope. An interrupted iteration reads the same causes and vectors on resume.
         """
         if not self.unnamed:
             return
         prompts = [[{"role": "user", "content": CAUSE_PROMPT.format(failure=text)}] for _, text in self.unnamed]
         with response_journal_scope(scope):
             answers = self.lm.batch_complete(prompts)
-        for (task_id, _), answer in zip(self.unnamed, answers, strict=True):
+        for index, ((task_id, _), answer) in enumerate(zip(self.unnamed, answers, strict=True)):
             cause = next((line.strip() for line in answer.splitlines() if line.strip()), None)
             if cause is None:
                 # The journal returns the same answer on resume, so an error here would block the run for good.
                 logger.warning("No cause was written for a failure of task %s; it is left out of the pool.", task_id)
                 continue
-            vector = self.embed(cause)
+            vector = self._embed_cause(f"{scope}-vectors", index, cause)
             if vector is None:
                 raise RuntimeError(f"Could not embed the cause of a failure of task {task_id}")
             self._add_to_cluster(task_id, cause, vector)

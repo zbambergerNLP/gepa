@@ -201,7 +201,7 @@ def test_checkpoint_of_another_policy_is_rejected(monkeypatch):
         sampler().set_state(state)
 
 
-def test_an_interrupted_iteration_reads_its_causes_from_the_journal(tmp_path, monkeypatch):
+def test_an_interrupted_iteration_reads_its_causes_and_vectors_from_the_journal(tmp_path, monkeypatch):
     requests = []
 
     def complete(**request):
@@ -225,6 +225,7 @@ def test_an_interrupted_iteration_reads_its_causes_from_the_journal(tmp_path, mo
     expected = draw(first, 0)
     resumed = fresh()
     resumed.set_state(saved)
+    resumed.embed = lambda cause: pytest.fail("the resumed iteration embedded a cause again")
     assert draw(resumed, 0) == expected
     assert resumed.clusters == first.clusters
     assert len(requests) == 1
@@ -294,6 +295,7 @@ def test_runner_condition_feeds_clustered_minibatches_to_the_optimizer(tmp_path,
 
     monkeypatch.setattr(runner, "LM", RunnerLM)
     monkeypatch.setattr(cm, "embedder", lambda model: one_hot)
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "test")
     adapter = FailingAdapter()
     run_condition(tmp_path, benchmark_with(adapter, tmp_path), "--reflection-minibatch-size", "16")
 
@@ -312,8 +314,10 @@ def test_runner_condition_feeds_clustered_minibatches_to_the_optimizer(tmp_path,
         ({}, (), "--reflection-minibatch-size 16"),
         ({"trainset": TRAIN[:10]}, ("--reflection-minibatch-size", "16"), "at least 16 training tasks"),
         ({"describe_failure": None}, ("--reflection-minibatch-size", "16"), "describe_failure"),
+        ({}, ("--reflection-minibatch-size", "16"), "DEEPINFRA_API_KEY"),
     ],
 )
-def test_runner_condition_rejects_an_incompatible_setup(tmp_path, changes, extra, message):
+def test_runner_condition_rejects_an_incompatible_setup(tmp_path, monkeypatch, changes, extra, message):
+    monkeypatch.delenv("DEEPINFRA_API_KEY", raising=False)
     with pytest.raises(ValueError, match=message):
         run_condition(tmp_path, benchmark_with(FailingAdapter(), tmp_path, **changes), *extra)

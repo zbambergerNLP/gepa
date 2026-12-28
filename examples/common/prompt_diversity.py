@@ -17,7 +17,7 @@ Scorers:
 
 - ``judge`` (default): an LLM scores shared behavior on a 1-10 rubric, and
   ``similarity = (score - 1) / 9``. It sees only the two prompts. The default is
-  Claude Opus 5.5 at medium effort through the ``claude`` CLI.
+  Claude Sonnet 5.6 at medium effort through the ``claude`` CLI.
 - ``embedding``: cosine similarity of the two prompt embeddings (negative values
   count as 0). Much cheaper; both prompts are embedded in the same way.
 
@@ -61,7 +61,7 @@ from functools import cache
 from pathlib import Path
 
 WINDOW = 10
-JUDGE_MODEL = "claude-opus-5-5"
+JUDGE_MODEL = "claude-sonnet-5-6"
 JUDGE_EFFORT = "medium"
 JUDGE_ATTEMPTS = 3
 EMBEDDING_MODEL = "deepinfra/Qwen/Qwen3-Embedding-8B"

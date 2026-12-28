@@ -24,7 +24,7 @@ DIRECTED_CONDITIONS = (
 )
 FOREST_CONDITIONS = {"react_v2", "react_v2_random", *DIRECTED_CONDITIONS}
 # Selected only by name, so "all" keeps its historical expansion.
-OPT_IN_CONDITIONS = ("counterfactual", *DIRECTED_CONDITIONS)
+OPT_IN_CONDITIONS = ("counterfactual", "clustered_minibatches", *DIRECTED_CONDITIONS)
 
 
 def add_variant_arguments(parser: argparse.ArgumentParser) -> None:
